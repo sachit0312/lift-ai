@@ -1,0 +1,116 @@
+appId: com.sachitgoyal.liftai
+---
+- runFlow: ../setup/reset-sample.yaml
+- takeScreenshot: training-plan
+- tapOn:
+    id: start-upcoming-workout
+- scrollUntilVisible:
+    element:
+      text: Expand Seated Cable Row
+    direction: DOWN
+    centerElement: true
+- tapOn: Expand Seated Cable Row
+- scrollUntilVisible:
+    element:
+      id: check-1-1
+    direction: DOWN
+    centerElement: true
+- tapOn:
+    id: check-1-1
+- assertVisible:
+    id: rest-owner
+    text: Seated Cable Row
+- copyTextFrom:
+    id: rest-countdown
+- evalScript: ${output.deadline = Date.now() + maestro.copiedText.split(':').reduce((t, n) => t * 60 + Number(n), 0) * 1000}
+- scrollUntilVisible:
+    element:
+      text: Collapse Seated Cable Row
+    direction: UP
+    centerElement: false
+- tapOn: Collapse Seated Cable Row
+- assertVisible: Expand Seated Cable Row
+- tapOn: Expand Bench Press
+- assertVisible: Collapse Bench Press
+- scrollUntilVisible:
+    element:
+      text: Add set to Bench Press
+    direction: DOWN
+    speed: 20
+    visibilityPercentage: 100
+- waitForAnimationToEnd
+- tapOn:
+    text: Add set to Bench Press
+- assertVisible:
+    id: sets-progress
+    text: 1/13 sets
+- scrollUntilVisible:
+    element:
+      id: weight-1-4
+    direction: UP
+    centerElement: true
+- tapOn:
+    id: weight-1-4
+- inputText: '145'
+- tapOn:
+    id: reps-1-4
+- inputText: '6'
+- tapOn:
+    id: check-1-4
+- assertVisible:
+    id: rest-owner
+    text: Seated Cable Row
+- copyTextFrom:
+    id: rest-countdown
+- assertTrue: ${Math.abs(output.deadline - Date.now() - maestro.copiedText.split(':').reduce((t, n) => t * 60 + Number(n), 0) * 1000) < 4500}
+- takeScreenshot: missed-set-rest
+- tapOn:
+    id: open-workout-order
+- takeScreenshot: exercise-order
+- tapOn: Move Bench Press up
+- tapOn:
+    id: done-workout-order
+- assertVisible:
+    id: rest-owner
+    text: Seated Cable Row
+- tapOn:
+    id: tab-progress
+- tapOn:
+    id: tab-train
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: rest-owner
+      text: Seated Cable Row
+    timeout: 10000
+- copyTextFrom:
+    id: rest-countdown
+- assertTrue: ${Math.abs(output.deadline - Date.now() - maestro.copiedText.split(':').reduce((t, n) => t * 60 + Number(n), 0) * 1000) < 4500}
+- assertVisible:
+    id: sets-progress
+    text: 2/13 sets
+- tapOn:
+    id: finish-workout-btn
+- tapOn:
+    id: confirm-finish-workout
+- assertVisible: Workout saved
+- tapOn: Done
+- runFlow:
+    when:
+      visible: 'Keep the original routine\?'
+    commands:
+      - tapOn: Keep routine
+- tapOn:
+    id: tab-progress
+- tapOn:
+    id: progress-journal-tab
+- tapOn:
+    text: Upper body.*
+    index: 0
+- assertVisible: 'Working, 145 lb, 6 reps, RPE .*'
+- assertVisible:
+    text: Bench Press.*
+    above:
+      text: Seated Cable Row.*
+- takeScreenshot: finished-workout

@@ -33,8 +33,11 @@ export const RestTimerBar = React.memo(function RestTimerBar({
   return (
     <View style={styles.restBar}>
       <View style={styles.restBarHeader}>
-        <Text style={styles.restBarLabel}>Rest — {exerciseName}</Text>
-        <Text style={styles.restBarTime}>
+        <View style={styles.restContext}>
+          <Text style={styles.restBarLabel}>Resting from</Text>
+          <Text style={styles.restExerciseName} numberOfLines={1} testID="rest-owner">{exerciseName}</Text>
+        </View>
+        <Text style={styles.restBarTime} testID="rest-countdown">
           {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, '0')}
         </Text>
       </View>
@@ -42,18 +45,18 @@ export const RestTimerBar = React.memo(function RestTimerBar({
         <View
           style={[
             styles.restBarFill,
-            { width: `${totalSeconds > 0 ? (remaining / totalSeconds) * 100 : 0}%` },
+            { width: `${totalSeconds > 0 ? Math.min(100, (remaining / totalSeconds) * 100) : 0}%` },
           ]}
         />
       </View>
       <View style={styles.restBarActions}>
-        <TouchableOpacity style={styles.restAdjustBtn} onPress={() => onAdjust(-15)}>
-          <Text style={styles.restAdjustText}>-15s</Text>
+        <TouchableOpacity style={styles.restAdjustBtn} onPress={() => onAdjust(-15)} accessibilityRole="button" accessibilityLabel="Reduce rest by 15 seconds">
+          <Text style={styles.restAdjustText}>−15s</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={styles.restAdjustBtn} onPress={() => onAdjust(15)}>
+        <TouchableOpacity style={styles.restAdjustBtn} onPress={() => onAdjust(15)} accessibilityRole="button" accessibilityLabel="Add 15 seconds of rest">
           <Text style={styles.restAdjustText}>+15s</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={styles.restSkipBtn} onPress={onDismiss}>
+        <TouchableOpacity style={styles.restSkipBtn} onPress={onDismiss} accessibilityRole="button" accessibilityLabel="Skip rest">
           <Text style={styles.restSkipText}>Skip</Text>
         </TouchableOpacity>
       </View>
@@ -86,53 +89,65 @@ export const ElapsedTimer = React.memo(function ElapsedTimer({ startedAt }: { st
 
 const styles = StyleSheet.create({
   restBar: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
-    backgroundColor: colors.surface,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
+    backgroundColor: colors.surfaceLight,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: borderRadius.md,
     padding: spacing.md,
-    paddingBottom: spacing.lg,
+    maxWidth: 600,
+    alignSelf: 'center',
+    width: '100%',
   },
   restBarHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: spacing.sm,
+    gap: spacing.sm,
+  },
+  restContext: {
+    flex: 1,
   },
   restBarLabel: {
     color: colors.textSecondary,
     fontSize: fontSize.sm,
   },
-  restBarTime: {
+  restExerciseName: {
     color: colors.text,
-    fontSize: fontSize.xl,
+    fontSize: fontSize.md,
+    fontWeight: fontWeight.semibold,
+  },
+  restBarTime: {
+    color: colors.primary,
+    fontSize: fontSize.xxl,
     fontWeight: fontWeight.bold,
+    fontVariant: ['tabular-nums'],
   },
   restBarInner: {
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: colors.surfaceLight,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.border,
     overflow: 'hidden',
     marginBottom: spacing.sm,
   },
   restBarFill: {
     height: '100%',
     backgroundColor: colors.primary,
-    borderRadius: 3,
+    borderRadius: 2,
   },
   restBarActions: {
     flexDirection: 'row',
-    justifyContent: 'center',
-    gap: spacing.md,
+    justifyContent: 'space-between',
+    gap: spacing.xs,
   },
   restAdjustBtn: {
-    backgroundColor: colors.surfaceLight,
-    borderRadius: borderRadius.full,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
+    backgroundColor: colors.surface,
+    borderRadius: borderRadius.sm,
+    paddingHorizontal: spacing.sm,
+    minHeight: layout.touchMin,
+    justifyContent: 'center',
+    alignItems: 'center',
+    flex: 1,
   },
   restAdjustText: {
     color: colors.textSecondary,
@@ -140,13 +155,14 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.medium,
   },
   restSkipBtn: {
-    backgroundColor: colors.primaryDim + '30',
-    borderRadius: borderRadius.full,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    minHeight: layout.buttonHeightSm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: borderRadius.sm,
+    paddingHorizontal: spacing.sm,
+    minHeight: layout.touchMin,
     justifyContent: 'center',
     alignItems: 'center',
+    flex: 1,
   },
   restSkipText: {
     color: colors.primaryLight,
@@ -154,8 +170,9 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.semibold,
   },
   headerTimer: {
-    color: colors.primary,
-    fontSize: fontSize.lg,
-    fontWeight: fontWeight.bold,
+    color: colors.textSecondary,
+    fontSize: fontSize.sm,
+    fontWeight: fontWeight.medium,
+    fontVariant: ['tabular-nums'],
   },
 });

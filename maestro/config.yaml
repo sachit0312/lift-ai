@@ -1,0 +1,6 @@
+flows:
+  - exercises/*.yaml
+  - history/*.yaml
+  - setup/sample-account.yaml
+  - templates/*.yaml
+  - workout/*.yaml

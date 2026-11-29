@@ -13,6 +13,10 @@ jest.mock('../../services/liveActivity', () => ({
 
 jest.mock('../../services/restTimerSnapshot', () => ({
   readRestTimerSnapshot: jest.fn(),
+  readLocalRestTimer: jest.fn(),
+  writeLocalRestTimer: jest.fn(),
+  clearLocalRestTimer: jest.fn(),
+  createRestTimerSessionId: jest.fn(() => 'fallback-session'),
 }));
 
 const {
@@ -21,7 +25,7 @@ const {
   scheduleRestNotification,
 } = require('../../services/liveActivity');
 const { resetRestProgressBaseline } = require('../../services/liveActivity');
-const { readRestTimerSnapshot } = require('../../services/restTimerSnapshot');
+const { readRestTimerSnapshot, readLocalRestTimer, writeLocalRestTimer, clearLocalRestTimer } = require('../../services/restTimerSnapshot');
 
 // Capture the AppState listener so tests can simulate foreground return
 let appStateCallback: ((state: string) => void) | null = null;
@@ -52,6 +56,7 @@ describe('useRestTimer', () => {
     jest.clearAllMocks();
     resetRestProgressBaseline.mockReturnValue('session-1');
     readRestTimerSnapshot.mockReturnValue(null);
+    readLocalRestTimer.mockReturnValue(null);
     appStateCallback = null;
   });
 
@@ -88,6 +93,89 @@ describe('useRestTimer', () => {
     expect(onRestUpdate).not.toHaveBeenCalled();
     expect(returned).toBe(result.current.currentEndTime);
     expect(returned).toBeGreaterThanOrEqual(Date.now() + 119 * 1000);
+  });
+
+  it('records the workout and exercise owning a new rest', () => {
+    const workoutRef = { current: { id: 'workout-1' } as any };
+    const { result } = renderHook(() => useRestTimer({ onRestEnd: jest.fn(), onRestUpdate: jest.fn(), workoutRef }));
+    act(() => result.current.startRestTimer(90, 'Seated Cable Row', 'row-1'));
+    expect(writeLocalRestTimer).toHaveBeenCalledWith(expect.objectContaining({ workoutId: 'workout-1', exerciseId: 'row-1', exerciseName: 'Seated Cable Row' }));
+    act(() => result.current.dismissRest());
+    expect(clearLocalRestTimer).toHaveBeenCalled();
+  });
+
+  it('restores an unexpired local rest without a Live Activity snapshot', () => {
+    const deadline = Date.now() + 40_000;
+    readLocalRestTimer.mockReturnValue({
+      version: 1, workoutId: 'workout-1', exerciseId: 'row-1',
+      exerciseName: 'Seated Cable Row', sessionId: 'session-1',
+      endTimeMs: deadline, updatedAtMs: Date.now(),
+    });
+    const { result } = setup();
+    let restored: ReturnType<typeof result.current.restoreRestTimer> = null;
+    act(() => { restored = result.current.restoreRestTimer('workout-1', ['row-1']); });
+    expect(restored).toEqual({ endTime: deadline, exerciseId: 'row-1', totalSeconds: 40, sessionId: 'session-1' });
+    expect(result.current.isResting).toBe(true);
+    expect(result.current.hasActiveRest()).toBe(true);
+    expect(result.current.restExerciseName).toBe('Seated Cable Row');
+    expect(scheduleRestNotification).not.toHaveBeenCalled();
+  });
+
+  it('rejects a rest from another workout or an expired deadline', () => {
+    readLocalRestTimer.mockReturnValue({
+      version: 1, workoutId: 'old-workout', exerciseId: 'row-1',
+      exerciseName: 'Seated Cable Row', sessionId: 'session-1',
+      endTimeMs: Date.now() + 40_000, updatedAtMs: Date.now(),
+    });
+    const { result } = setup();
+    act(() => { expect(result.current.restoreRestTimer('workout-1', ['row-1'])).toBeNull(); });
+    expect(result.current.isResting).toBe(false);
+    readLocalRestTimer.mockReturnValue({
+      version: 1, workoutId: 'workout-1', exerciseId: 'row-1',
+      exerciseName: 'Seated Cable Row', sessionId: 'session-1',
+      endTimeMs: Date.now() - 1, updatedAtMs: Date.now(),
+    });
+    act(() => { expect(result.current.restoreRestTimer('workout-1', ['row-1'])).toBeNull(); });
+    expect(clearLocalRestTimer).toHaveBeenCalled();
+  });
+
+  it('ignores an external snapshot from a previous rest session', () => {
+    const deadline = Date.now() + 50_000;
+    readLocalRestTimer.mockReturnValue({
+      version: 1, workoutId: 'workout-1', exerciseId: 'row-1',
+      exerciseName: 'Seated Cable Row', sessionId: 'new-session',
+      endTimeMs: deadline, updatedAtMs: Date.now(),
+    });
+    readRestTimerSnapshot.mockReturnValue({
+      sessionId: 'old-session', isActive: true,
+      endTimeMs: deadline + 20_000, updatedAtMs: Date.now() + 1,
+      maxRestSeconds: 500,
+    });
+    const { result } = setup();
+    let restored: ReturnType<typeof result.current.restoreRestTimer> = null;
+    act(() => { restored = result.current.restoreRestTimer('workout-1', ['row-1']); });
+    expect(restored).toMatchObject({ endTime: deadline, totalSeconds: 50, sessionId: 'new-session' });
+  });
+
+  it('uses a newer matching intent deadline but seeds progress from remaining time', () => {
+    const deadline = Date.now() + 50_000;
+    const adjusted = deadline + 15_000;
+    readLocalRestTimer.mockReturnValue({
+      version: 1, workoutId: 'workout-1', exerciseId: 'row-1',
+      exerciseName: 'Seated Cable Row', sessionId: 'same-session',
+      endTimeMs: deadline, updatedAtMs: Date.now(),
+    });
+    readRestTimerSnapshot.mockReturnValue({
+      sessionId: 'same-session', isActive: true,
+      endTimeMs: adjusted, updatedAtMs: Date.now() + 1,
+      maxRestSeconds: 500,
+    });
+    const { result } = setup();
+    let restored: ReturnType<typeof result.current.restoreRestTimer> = null;
+    act(() => { restored = result.current.restoreRestTimer('workout-1', ['row-1']); });
+    expect(restored).toMatchObject({ endTime: adjusted, totalSeconds: 65 });
+    expect(result.current.restTotal).toBe(65);
+    expect(writeLocalRestTimer).toHaveBeenCalledWith(expect.objectContaining({ endTimeMs: adjusted }));
   });
 
   it('clears restExerciseId when the rest ends', () => {

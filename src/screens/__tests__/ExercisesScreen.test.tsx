@@ -1,13 +1,15 @@
 import React from 'react';
 import { render, waitFor, fireEvent } from '@testing-library/react-native';
-import { getAllExercises } from '../../services/database';
+import { createExercise, getAllExercises, updateExercise } from '../../services/database';
 
 jest.mock('../../services/database', () => ({
   getAllExercises: jest.fn().mockResolvedValue([
     { id: 'ex1', name: 'Bench Press', type: 'weighted', muscle_groups: ['Chest'], training_goal: 'hypertrophy', description: '', created_at: new Date().toISOString(), user_id: null },
-    { id: 'ex2', name: 'Squat', type: 'weighted', muscle_groups: ['Quads'], training_goal: 'strength', description: '', created_at: new Date().toISOString(), user_id: null },
+    { id: 'ex2', name: 'Squat', type: 'weighted', muscle_groups: ['Quads'], training_goal: 'strength', description: '', created_at: new Date().toISOString(), user_id: 'user-1' },
   ]),
   updateExercise: jest.fn().mockResolvedValue(undefined),
+  createExercise: jest.fn().mockResolvedValue({ id: 'ex3', name: 'Cable row', type: 'weighted', muscle_groups: ['Back'], training_goal: 'hypertrophy', description: '', user_id: 'user-1' }),
+  upsertExerciseNote: jest.fn().mockResolvedValue(undefined),
   getBestE1RM: jest.fn().mockResolvedValue(null),
   updateExerciseFormNotes: jest.fn().mockResolvedValue(undefined),
   updateExerciseMachineNotes: jest.fn().mockResolvedValue(undefined),
@@ -99,18 +101,63 @@ describe('ExercisesScreen', () => {
     });
   });
 
-  it('opens edit modal on long-press', async () => {
+  it('opens the custom exercise editor on long-press', async () => {
     const { getByText, getByTestId } = render(<ExercisesScreen />);
 
     await waitFor(() => {
-      expect(getByText('Bench Press')).toBeTruthy();
+      expect(getByText('Squat')).toBeTruthy();
     });
 
-    fireEvent(getByText('Bench Press'), 'longPress');
+    fireEvent(getByText('Squat'), 'longPress');
 
     await waitFor(() => {
       expect(getByText('Edit Exercise')).toBeTruthy();
       expect(getByTestId('edit-exercise-name')).toBeTruthy();
     });
+  });
+
+  it('preserves description prose while changing a custom exercise to plate-loaded', async () => {
+    (getAllExercises as jest.Mock).mockResolvedValueOnce([
+      { id: 'ex2', name: 'Squat', type: 'weighted', muscle_groups: ['Quads'], training_goal: 'strength', description: 'Use controlled depth.\nEquipment: Free weights', created_at: new Date().toISOString(), user_id: 'user-1' },
+    ]);
+    const view = render(<ExercisesScreen />);
+    fireEvent.press(await view.findByLabelText('Edit Squat'));
+    expect(view.getByTestId('equipment-free_weights').props.accessibilityState.selected).toBe(true);
+    fireEvent.press(view.getByTestId('equipment-plate_loaded'));
+    fireEvent.press(view.getByText('Save'));
+    await waitFor(() => expect(updateExercise).toHaveBeenCalledWith('ex2', expect.objectContaining({
+      type: 'weighted', description: 'Use controlled depth.\nEquipment: Plate-loaded',
+    })));
+  });
+
+  it('keeps shared exercise definitions read-only', async () => {
+    const { findByText, queryByTestId } = render(<ExercisesScreen />);
+
+    fireEvent(await findByText('Bench Press'), 'longPress');
+
+    expect(queryByTestId('edit-exercise-name')).toBeNull();
+  });
+
+  it('shows a filtered empty state and clears the query', async () => {
+    const { getByTestId, findByText, getByLabelText } = render(<ExercisesScreen />);
+    await findByText('Bench Press');
+
+    fireEvent.changeText(getByTestId('exercise-search'), 'not in catalog');
+    await findByText('No matching exercises');
+    fireEvent.press(getByLabelText('Clear search'));
+
+    expect(await findByText('Bench Press')).toBeTruthy();
+  });
+
+  it('creates a standalone exercise from an unmatched search', async () => {
+    const view = render(<ExercisesScreen />);
+    await view.findByText('Bench Press');
+    fireEvent.changeText(view.getByTestId('exercise-search'), 'Cable row');
+    fireEvent.press(view.getByTestId('create-exercise-toggle'));
+    expect(view.getByTestId('exercise-name-input').props.value).toBe('Cable row');
+    fireEvent.press(view.getByTestId('muscle-Back'));
+    fireEvent.press(view.getByTestId('save-exercise-btn'));
+    await waitFor(() => expect(createExercise).toHaveBeenCalledTimes(1));
+    expect(view.getByText('Cable row')).toBeTruthy();
   });
 });

@@ -1,257 +1,192 @@
 import React from 'react';
-import { render, waitFor } from '@testing-library/react-native';
-import { createMockExercise, createMockSession } from '../../__tests__/helpers/factories';
+import { act, fireEvent, render, waitFor } from '@testing-library/react-native';
+import { LineChart } from 'react-native-chart-kit';
+import { createMockExercise, createMockSession as makePartialSession, createMockWorkout } from '../../__tests__/helpers/factories';
+import type { WorkoutSet } from '../../types/database';
 
-jest.mock('../../services/database', () => ({
-  getExerciseHistory: jest.fn().mockResolvedValue([]),
-  // getE1RMSummary replaced the three legacy 1RM calls; mock returns null by default.
-  getE1RMSummary: jest.fn().mockResolvedValue(null),
-}));
+function createMockSession(date: string, sets: Partial<WorkoutSet>[] = [{}]) {
+  const session = makePartialSession(date, sets);
+  return { workout: createMockWorkout(session.workout), sets: session.sets };
+}
 
+jest.mock('../../services/database', () => ({ getExerciseHistory: jest.fn().mockResolvedValue([]) }));
 jest.mock('react-native-chart-kit', () => {
   const { View } = require('react-native');
-  return {
-    LineChart: (props: any) => require('react').createElement(View, { testID: 'line-chart' }),
-  };
+  return { LineChart: jest.fn(() => require('react').createElement(View, { testID: 'line-chart' })) };
 });
 
 import ExerciseHistoryContent from '../ExerciseHistoryContent';
-import { getExerciseHistory, getE1RMSummary } from '../../services/database';
+import { getExerciseHistory } from '../../services/database';
 
-const mockExercise = createMockExercise({ name: 'Bench Press' });
-
-const threeSessions = [
-  createMockSession('2026-01-20T10:00:00Z', [{ weight: 135, reps: 10 }]),
-  createMockSession('2026-01-22T10:00:00Z', [{ weight: 145, reps: 8 }]),
-  createMockSession('2026-01-25T10:00:00Z', [{ weight: 150, reps: 6 }]),
+const bench = createMockExercise({ id: 'bench', name: 'Bench Press' });
+const sessions = [
+  createMockSession('2026-01-29T10:00:00Z', [{ weight: 145, reps: 6, rpe: 8 }]),
+  createMockSession('2026-01-25T10:00:00Z', [{ weight: 140, reps: 6, rpe: 8 }]),
+  createMockSession('2026-01-20T10:00:00Z', [{ weight: 135, reps: 6, rpe: 8 }]),
 ];
 
 describe('ExerciseHistoryContent', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-01-31T10:00:00Z'));
+    jest.mocked(getExerciseHistory).mockResolvedValue(sessions);
   });
+  afterEach(() => jest.restoreAllMocks());
 
-  it('shows no data message when no workout history', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue([]);
-
-    const { findByText } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByText('No workout data yet')).toBeTruthy();
-  });
-
-  it('shows 2 more sessions needed message with 1 session', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue([
-      createMockSession('2026-01-20T10:00:00Z', [{ weight: 135, reps: 10 }]),
+  it('shows colored set symbols and the logged effort when a session is opened', async () => {
+    const session = createMockSession('2026-01-29T10:00:00Z', [
+      { tag: 'warmup', rpe: null }, { tag: 'working', rpe: 8 },
+      { tag: 'failure', rpe: null }, { tag: 'drop', rpe: 9 },
     ]);
-
-    const { findByText } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByText('2 more sessions needed for chart')).toBeTruthy();
+    jest.mocked(getExerciseHistory).mockResolvedValue([session]);
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    fireEvent.press(await view.findByTestId('session-date-0'));
+    for (const symbol of ['W', '2', 'F', 'D']) expect(view.getByText(symbol)).toBeTruthy();
+    expect(view.getByText('RPE 8')).toBeTruthy();
+    expect(view.getByText('RPE 10')).toBeTruthy();
+    expect(view.queryByText('Working')).toBeNull();
   });
 
-  it('shows 1 more session needed message with 2 sessions', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue([
-      createMockSession('2026-01-20T10:00:00Z', [{ weight: 135, reps: 10 }]),
-      createMockSession('2026-01-22T10:00:00Z', [{ weight: 140, reps: 8 }]),
-    ]);
-
-    const { findByText } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByText('1 more session needed for chart')).toBeTruthy();
+  it('switches the single chart from estimated 1RM to session volume', async () => {
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    fireEvent(await view.findByTestId('exercise-chart-group'), 'layout', { nativeEvent: { layout: { width: 287.5 } } });
+    expect(view.getByText('Estimated 1RM')).toBeTruthy();
+    const first = jest.mocked(LineChart).mock.calls.at(-1)?.[0];
+    expect(first?.width).toBe(287);
+    expect(first?.data.labels).toEqual(['1/20', '1/25', '1/29']);
+    expect(view.getByText('since Jan 20')).toBeTruthy();
+    fireEvent(view.getByTestId('line-chart'), 'dataPointClick', { index: 0 });
+    expect(view.queryByText('since Jan 20')).toBeNull();
+    fireEvent.press(view.getByTestId('metric-volume'));
+    expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.datasets[0].data).toEqual([810, 840, 870]);
+    expect(view.getAllByTestId('line-chart')).toHaveLength(1);
+    expect(view.queryByText(/sessions within 30 days/)).toBeNull();
   });
 
-  it('hides PR banner when less than 3 sessions', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue([
-      createMockSession('2026-01-20T10:00:00Z', [{ weight: 135, reps: 10 }]),
-      createMockSession('2026-01-22T10:00:00Z', [{ weight: 140, reps: 8 }]),
-    ]);
-
-    const { queryByText } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    await waitFor(() => {
-      expect(queryByText('Estimated 1RM')).toBeNull();
-    });
-  });
-
-  it('shows PR banner and chart with sufficient data', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue(threeSessions);
-    (getE1RMSummary as jest.Mock).mockResolvedValue({ best: 200, current: 180, confidence: { value: 200, confidence: 'HIGH', margin: 0 } });
-
-    const { findByText, findAllByText, getAllByTestId } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByText('Estimated 1RM')).toBeTruthy();
-    const lbElements = await findAllByText(/\d+ lb/);
-    expect(lbElements.length).toBeGreaterThan(0);
-    const oneRmElements = await findAllByText(/1RM/);
-    expect(oneRmElements.length).toBeGreaterThan(0);
-    await waitFor(() => {
-      expect(getAllByTestId('line-chart').length).toBeGreaterThan(0);
-    });
-    expect(await findByText('Recent Performances')).toBeTruthy();
-  });
-
-  it('shows all sets per session in recent performances', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue([
-      createMockSession('2026-01-25T10:00:00Z', [
-        { weight: 135, reps: 10, set_number: 1 },
-        { weight: 145, reps: 8, set_number: 2 },
-        { weight: 150, reps: 6, set_number: 3 },
+  it('uses the best working or failure set at 1–10 reps, but counts higher reps and drops in volume', async () => {
+    const mixed = [
+      createMockSession('2026-01-20T10:00:00Z', [{ weight: 100, reps: 5 }]),
+      createMockSession('2026-01-25T10:00:00Z', [{ weight: 100, reps: 5 }]),
+      createMockSession('2026-01-29T10:00:00Z', [
+        { weight: 300, reps: 5, tag: 'warmup' },
+        { weight: 250, reps: 5, tag: 'drop' },
+        { weight: 140, reps: 12, tag: 'working' },
+        { weight: 150, reps: 5, tag: 'failure', rpe: null },
+        { weight: 135, reps: 5, tag: 'working', rpe: 8 },
       ]),
-    ]);
-
-    const { findByText } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByText(/135lb × 10/)).toBeTruthy();
-    expect(await findByText(/145lb × 8/)).toBeTruthy();
-    expect(await findByText(/150lb × 6/)).toBeTruthy();
-  });
-
-  it('shows RPE as badge when present on a non-failure set', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue([
-      createMockSession('2026-01-25T10:00:00Z', [
-        { weight: 135, reps: 10, rpe: 8 },
-      ]),
-    ]);
-
-    const { findByText, queryByText } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByText('8')).toBeTruthy();
-    expect(queryByText(/@ RPE/)).toBeNull();
-  });
-
-  it('shows tag badges for failure/drop sets but filters warmup from recents', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue([
-      createMockSession('2026-01-25T10:00:00Z', [
-        { weight: 100, reps: 10, tag: 'warmup', set_number: 1 },
-        { weight: 135, reps: 8, tag: 'working', set_number: 2 },
-        { weight: 135, reps: 5, tag: 'failure', set_number: 3 },
-      ]),
-    ]);
-
-    const { findByText, queryByText } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByText('F')).toBeTruthy();
-    expect(queryByText('W')).toBeNull();
-  });
-
-  it('excludes all-warmup sessions from recent performances', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue([
-      createMockSession('2026-01-25T10:00:00Z', [
-        { weight: 60, reps: 10, tag: 'warmup', set_number: 1 },
-      ]),
-      createMockSession('2026-01-22T10:00:00Z', [
-        { weight: 135, reps: 8, tag: 'working', set_number: 1 },
-      ]),
-    ]);
-
-    const { findByText, queryByText } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByText(/135lb × 8/)).toBeTruthy();
-    expect(queryByText(/60lb × 10/)).toBeNull();
-  });
-
-  it('shows volume chart with 3+ sessions', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue(threeSessions);
-
-    const { findByText, findAllByTestId } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByText('Volume Progression')).toBeTruthy();
-    const charts = await findAllByTestId('line-chart');
-    expect(charts.length).toBe(2);
-  });
-
-  it('shows plateau badge when 1RM unchanged for 5 sessions', async () => {
-    const plateauSessions = [
-      createMockSession('2026-01-20T10:00:00Z', [{ weight: 180, reps: 5 }]),
-      createMockSession('2026-01-18T10:00:00Z', [{ weight: 180, reps: 5 }]),
-      createMockSession('2026-01-16T10:00:00Z', [{ weight: 180, reps: 5 }]),
-      createMockSession('2026-01-14T10:00:00Z', [{ weight: 180, reps: 5 }]),
-      createMockSession('2026-01-12T10:00:00Z', [{ weight: 180, reps: 5 }]),
-      createMockSession('2026-01-08T10:00:00Z', [{ weight: 240, reps: 1 }]),
-      createMockSession('2026-01-05T10:00:00Z', [{ weight: 250, reps: 1 }]),
     ];
-
-    (getExerciseHistory as jest.Mock).mockResolvedValue(plateauSessions);
-
-    const { findByTestId, findByText } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    expect(await findByTestId('plateau-badge')).toBeTruthy();
-    expect(await findByText(/Plateau/)).toBeTruthy();
+    jest.mocked(getExerciseHistory).mockResolvedValue(mixed);
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    fireEvent(await view.findByTestId('exercise-chart-group'), 'layout', { nativeEvent: { layout: { width: 300 } } });
+    expect(view.getByText(/150 lb × 5 @ 10/)).toBeTruthy();
+    fireEvent.press(view.getByTestId('metric-volume'));
+    expect(view.getByText(/Jan 29 · Session volume/)).toBeTruthy();
+    expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.datasets[0].data.at(-1))
+      .toBe(250 * 5 + 140 * 12 + 150 * 5 + 135 * 5);
   });
 
-  it('does not show plateau badge when improving', async () => {
-    const improvingSessions = [
-      createMockSession('2026-01-10T10:00:00Z', [{ weight: 135, reps: 5 }]),
-      createMockSession('2026-01-12T10:00:00Z', [{ weight: 145, reps: 5 }]),
-      createMockSession('2026-01-14T10:00:00Z', [{ weight: 155, reps: 5 }]),
-      createMockSession('2026-01-16T10:00:00Z', [{ weight: 165, reps: 5 }]),
-      createMockSession('2026-01-18T10:00:00Z', [{ weight: 175, reps: 5 }]),
-      createMockSession('2026-01-20T10:00:00Z', [{ weight: 185, reps: 5 }]),
+  it('queries the 30-day window and rep range before limiting qualifying sessions', async () => {
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    await view.findByTestId('exercise-chart-group');
+    expect(getExerciseHistory).toHaveBeenCalledWith('bench', 5, {
+      requireLoadedWorkingSet: true, includeZeroLoad: false, maxReps: 10,
+      since: '2026-01-01T10:00:00.000Z', until: '2026-01-31T10:00:00.000Z',
+    });
+  });
+
+  it('hides a stale chart and retains earlier sessions', async () => {
+    const old = [createMockSession('2025-12-15T10:00:00Z', [{ weight: 100, reps: 8 }])];
+    jest.mocked(getExerciseHistory).mockImplementation(async (_id, limit) => limit === 21 ? old : []);
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    expect(await view.findByText('No estimated 1RM sessions in the last 30 days')).toBeTruthy();
+    expect(view.queryByTestId('exercise-chart-group')).toBeNull();
+    expect(view.getByTestId('session-row-0')).toBeTruthy();
+  });
+
+  it('shows volume when high-rep sessions have no qualifying 1RM estimate', async () => {
+    const highReps = [20, 25, 29].map(day => createMockSession(`2026-01-${day}T10:00:00Z`, [{ weight: 100, reps: 12 }]));
+    jest.mocked(getExerciseHistory).mockImplementation(async (_id, limit, options) => options?.maxReps ? [] : highReps);
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    expect(await view.findByText('No estimated 1RM sessions in the last 30 days')).toBeTruthy();
+    fireEvent.press(view.getByTestId('metric-volume'));
+    fireEvent(view.getByTestId('exercise-chart-group'), 'layout', { nativeEvent: { layout: { width: 300 } } });
+    expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.datasets[0].data).toEqual([1200, 1200, 1200]);
+  });
+
+  it('shows bodyweight best reps and total reps with zero added load', async () => {
+    const pullup = createMockExercise({ id: 'pullup', type: 'bodyweight' });
+    const reps = [12, 15, 18].map(day => createMockSession(`2026-01-${day}T10:00:00Z`, [
+      { weight: 0, reps: day }, { weight: 0, reps: 5, tag: 'failure' }, { weight: 0, reps: 10, tag: 'warmup' },
+    ]));
+    jest.mocked(getExerciseHistory).mockResolvedValue(reps);
+    const view = render(<ExerciseHistoryContent exercise={pullup} />);
+    fireEvent(await view.findByTestId('exercise-chart-group'), 'layout', { nativeEvent: { layout: { width: 300 } } });
+    expect(view.getByText('Best reps')).toBeTruthy();
+    expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.datasets[0].data).toEqual([12, 15, 18]);
+    fireEvent.press(view.getByTestId('metric-volume'));
+    expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.datasets[0].data).toEqual([17, 20, 23]);
+  });
+
+  it('includes the exact 30-day boundary and excludes older and future sessions', async () => {
+    const boundary = [
+      createMockSession('2026-02-01T10:00:00Z'),
+      createMockSession('2026-01-31T10:00:00Z'),
+      createMockSession('2026-01-15T10:00:00Z'),
+      createMockSession('2026-01-01T02:00:00-08:00'),
+      createMockSession('2026-01-01T09:59:59.999Z'),
     ];
-
-    (getExerciseHistory as jest.Mock).mockResolvedValue(improvingSessions);
-
-    const { queryByTestId } = render(
-      <ExerciseHistoryContent exercise={mockExercise} />
-    );
-
-    await waitFor(() => {
-      expect(queryByTestId('plateau-badge')).toBeNull();
-    });
+    jest.mocked(getExerciseHistory).mockResolvedValue(boundary);
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    fireEvent(await view.findByTestId('exercise-chart-group'), 'layout', { nativeEvent: { layout: { width: 300 } } });
+    expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.labels).toEqual(['1/1', '1/15', '1/31']);
   });
 
-  it('renders session cards with dates and testIDs', async () => {
-    (getExerciseHistory as jest.Mock).mockResolvedValue([
-      {
-        workout: { id: 'w1', started_at: '2024-01-15T10:00:00Z' },
-        sets: [
-          { id: 's1', set_number: 1, weight: 135, reps: 8, is_completed: true, tag: 'working', rpe: null, notes: null },
-          { id: 's2', set_number: 2, weight: 145, reps: 6, is_completed: true, tag: 'working', rpe: null, notes: null },
-        ],
-      },
-      {
-        workout: { id: 'w2', started_at: '2024-01-12T10:00:00Z' },
-        sets: [
-          { id: 's3', set_number: 1, weight: 130, reps: 10, is_completed: true, tag: 'working', rpe: null, notes: null },
-        ],
-      },
-      {
-        workout: { id: 'w3', started_at: '2024-01-08T10:00:00Z' },
-        sets: [
-          { id: 's4', set_number: 1, weight: 125, reps: 12, is_completed: true, tag: 'working', rpe: null, notes: null },
-        ],
-      },
-    ]);
+  it('caps both chart metrics at the five most recent sessions', async () => {
+    const seven = [31, 29, 27, 25, 23, 21, 19].map(day =>
+      createMockSession(`2026-01-${day}T10:00:00Z`, [{ weight: day, reps: 5 }]));
+    jest.mocked(getExerciseHistory).mockResolvedValue(seven);
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    fireEvent(await view.findByTestId('exercise-chart-group'), 'layout', { nativeEvent: { layout: { width: 300 } } });
+    expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.labels).toEqual(['1/23', '1/25', '1/27', '1/29', '1/31']);
+    fireEvent.press(view.getByTestId('metric-volume'));
+    expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.datasets[0].data).toEqual([115, 125, 135, 145, 155]);
+  });
 
-    const { getByTestId } = render(
-      <ExerciseHistoryContent exercise={createMockExercise()} />
-    );
+  it('ignores a late response after switching exercises', async () => {
+    type History = Awaited<ReturnType<typeof getExerciseHistory>>;
+    let resolveBench!: (value: History) => void;
+    const pendingBench = new Promise<History>(resolve => { resolveBench = resolve; });
+    jest.mocked(getExerciseHistory).mockImplementation(exerciseId =>
+      exerciseId === bench.id ? pendingBench : Promise.resolve([]));
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    view.rerender(<ExerciseHistoryContent exercise={createMockExercise({ id: 'other' })} />);
+    expect(await view.findByText('No workout data yet')).toBeTruthy();
+    await act(async () => { resolveBench(sessions); });
+    expect(view.queryByTestId('exercise-chart-group')).toBeNull();
+    expect(view.getByText('No workout data yet')).toBeTruthy();
+  });
 
-    await waitFor(() => {
-      expect(getByTestId('session-row-0')).toBeTruthy();
-      expect(getByTestId('session-date-0')).toBeTruthy();
-    });
+  it('pages older sessions without changing the five-session chart limit', async () => {
+    const twentyOne = Array.from({ length: 21 }, (_, index) =>
+      createMockSession(`2025-12-${String(21 - index).padStart(2, '0')}T10:00:00Z`, [{ weight: 100 + index, reps: 5 }]));
+    jest.mocked(getExerciseHistory).mockImplementation(async (_id, limit) => limit === 5 ? [] : twentyOne);
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    fireEvent.press(await view.findByTestId('toggle-older-performances'));
+    fireEvent.press(view.getByTestId('load-older-performances'));
+    await waitFor(() => expect(getExerciseHistory).toHaveBeenCalledWith(bench.id, 41, {
+      requireLoadedWorkingSet: true, includeZeroLoad: false, includeDrop: true,
+    }));
+    expect(jest.mocked(getExerciseHistory).mock.calls.filter(([, limit]) => limit === 5)).toHaveLength(4);
+  });
+
+  it('reloads the selected exercise when refreshRevision changes', async () => {
+    let current = [] as Awaited<ReturnType<typeof getExerciseHistory>>;
+    jest.mocked(getExerciseHistory).mockImplementation(async () => current);
+    const view = render(<ExerciseHistoryContent exercise={bench} refreshRevision={1} />);
+    expect(await view.findByText('No workout data yet')).toBeTruthy();
+    current = sessions;
+    view.rerender(<ExerciseHistoryContent exercise={bench} refreshRevision={2} />);
+    expect(await view.findByTestId('exercise-chart-group')).toBeTruthy();
+    expect(getExerciseHistory).toHaveBeenCalledTimes(6);
   });
 });

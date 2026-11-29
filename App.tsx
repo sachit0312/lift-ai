@@ -8,6 +8,7 @@ import { AuthProvider } from './src/contexts/AuthContext';
 import RootNavigator from './src/navigation/RootNavigator';
 import { ErrorBoundary } from './src/components/ErrorBoundary';
 import { colors } from './src/theme';
+import { isSampleProfile } from './src/services/sampleProfile';
 
 if (__DEV__) {
   LogBox.ignoreLogs([
@@ -25,7 +26,7 @@ if (__DEV__) {
 
 Sentry.init({
   dsn: process.env.EXPO_PUBLIC_SENTRY_DSN,
-  enabled: !!process.env.EXPO_PUBLIC_SENTRY_DSN,
+  enabled: !isSampleProfile && !!process.env.EXPO_PUBLIC_SENTRY_DSN,
   // Dev: sample nothing so profiling isn't distorted. Re-enable selectively when
   // actively investigating a perf issue by temporarily setting this to 1.0.
   tracesSampleRate: __DEV__ ? 0 : 0.2,

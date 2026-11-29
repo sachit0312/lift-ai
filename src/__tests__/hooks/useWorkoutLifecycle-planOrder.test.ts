@@ -39,6 +39,7 @@ jest.mock('../../services/database', () => ({
   getPlannedExerciseIds: jest.fn().mockResolvedValue(null),
   insertSkippedPlaceholderSets: jest.fn().mockResolvedValue(undefined),
   startWorkout: (...args: unknown[]) => mockStartWorkout(...args),
+  publishWorkoutStart: jest.fn().mockResolvedValue(undefined),
   getTemplateExercises: (...args: unknown[]) => mockGetTemplateExercises(...args),
   addWorkoutSetsBatch: (...args: unknown[]) => mockAddWorkoutSetsBatch(...args),
   getBestE1RM: (...args: unknown[]) => mockGetBestE1RM(...args),
@@ -285,7 +286,7 @@ describe('useWorkoutLifecycle — handleAddExerciseToWorkout exercise_order (Fix
 
     const makeLocalBlock = (exercise: ReturnType<typeof createMockExercise>, order: number): ExerciseBlock => ({
       exercise,
-      sets: [{ id: `s-${exercise.id}`, exercise_id: exercise.id, set_number: 1, weight: '', reps: '', rpe: '', tag: 'working' as const, is_completed: false, previous: null, exercise_order: order }],
+      sets: [{ id: `s-${exercise.id}`, exercise_id: exercise.id, set_number: 1, weight: '', reps: '', rpe: '', tag: 'working' as const, is_completed: false, exercise_order: order }],
       lastTime: null, machineNotesExpanded: false, machineNotes: '', restSeconds: 90, restEnabled: true,
     });
 
@@ -343,7 +344,7 @@ describe('useWorkoutLifecycle — handleAddExerciseToWorkout exercise_order (Fix
 
     const makeLocalBlock = (exercise: ReturnType<typeof createMockExercise>, order: number): ExerciseBlock => ({
       exercise,
-      sets: [{ id: `s-${exercise.id}`, exercise_id: exercise.id, set_number: 1, weight: '', reps: '', rpe: '', tag: 'working' as const, is_completed: false, previous: null, exercise_order: order }],
+      sets: [{ id: `s-${exercise.id}`, exercise_id: exercise.id, set_number: 1, weight: '', reps: '', rpe: '', tag: 'working' as const, is_completed: false, exercise_order: order }],
       lastTime: null, machineNotesExpanded: false, machineNotes: '', restSeconds: 90, restEnabled: true,
     });
 

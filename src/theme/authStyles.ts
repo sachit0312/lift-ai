@@ -7,19 +7,18 @@ export const authStyles = StyleSheet.create({
     backgroundColor: colors.background,
   },
   inner: {
-    flex: 1,
+    flexGrow: 1,
+    paddingVertical: spacing.lg,
     paddingHorizontal: spacing.lg,
     justifyContent: 'center',
   },
-  logoContainer: {
-    alignItems: 'center',
-    marginBottom: spacing.xl,
-  },
+  wordmark: { color: colors.text, fontSize: fontSize.xl, fontWeight: fontWeight.semibold, letterSpacing: -1.5, marginBottom: spacing.xl },
+  label: { color: colors.textSecondary, fontSize: fontSize.sm, marginBottom: spacing.xs },
   title: {
     color: colors.text,
-    fontSize: fontSize.xxl,
-    fontWeight: fontWeight.bold,
-    textAlign: 'center',
+    fontSize: fontSize.title,
+    fontWeight: fontWeight.semibold,
+    letterSpacing: -1.2,
     marginBottom: spacing.lg,
   },
   errorText: {
@@ -49,7 +48,7 @@ export const authStyles = StyleSheet.create({
     justifyContent: 'center',
   },
   primaryButtonText: {
-    color: colors.white,
+    color: colors.background,
     fontSize: fontSize.lg,
     fontWeight: fontWeight.semibold,
   },
@@ -57,7 +56,9 @@ export const authStyles = StyleSheet.create({
     opacity: 0.6,
   },
   switchLink: {
-    marginTop: spacing.xl,
+    minHeight: layout.touchMin,
+    justifyContent: 'center',
+    marginTop: spacing.md,
     alignItems: 'center',
   },
   switchText: {

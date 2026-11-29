@@ -1,22 +1,21 @@
+import { parseWorkoutTime } from './format';
+
 const DAY_MS = 86400000;
 
 function normalizeToDay(date: Date): number {
-  const d = new Date(date);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
 }
 
 export function calculateStreak(workoutDates: string[]): number {
   if (workoutDates.length === 0) return 0;
 
   const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const todayTime = today.getTime();
+  const todayTime = normalizeToDay(today);
   const yesterdayTime = todayTime - DAY_MS;
 
   const workoutDays = new Set<number>();
   for (const d of workoutDates) {
-    workoutDays.add(normalizeToDay(new Date(d)));
+    workoutDays.add(normalizeToDay(new Date(parseWorkoutTime(d))));
   }
 
   let checkDate = todayTime;

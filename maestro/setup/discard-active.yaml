@@ -1,0 +1,12 @@
+appId: com.sachitgoyal.liftai
+tags:
+  - helper
+---
+# Cleanup for scenarios that started a blank sample workout.
+- tapOn:
+    id: cancel-workout-btn
+- tapOn: Discard
+- extendedWaitUntil:
+    visible:
+      id: open-account
+    timeout: 10000

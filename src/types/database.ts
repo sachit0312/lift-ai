@@ -16,6 +16,7 @@ export interface Exercise {
 export interface ExerciseNotes {
   form_notes: string | null;
   machine_notes: string | null;
+  default_rest_seconds?: number | null;
 }
 
 export type ExerciseWithNotes = Exercise & ExerciseNotes;
@@ -50,10 +51,13 @@ export interface Workout {
   exercise_coach_notes: string | null;
   session_notes: string | null;
   planned_exercise_ids: string | null;  // JSON array of exercise_ids in plan order
+  rest_settings?: string | null; // Local active-workout overrides, keyed by exercise ID.
   template_name?: string;
 }
 
 export interface WorkoutSet {
+  /** Local undo information while editing an active failure set. */
+  rpe_previous_tag?: 'working' | 'drop' | null;
   id: string;
   workout_id: string;
   exercise_id: string;

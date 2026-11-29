@@ -98,7 +98,6 @@ function makeBlock(exerciseId: string): ExerciseBlock {
         rpe: '',
         tag: 'working' as const,
         is_completed: true,
-        previous: null,
       },
     ],
     lastTime: null,

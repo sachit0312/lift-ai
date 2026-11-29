@@ -1,24 +1,22 @@
 appId: com.sachitgoyal.liftai
+tags:
+  - helper
 ---
-# Prerequisites: run seed-exercises.yaml first to populate data
-# This flow assumes no active workout (fresh state or after seed)
-- launchApp
-- waitForAnimationToEnd
-
-# Go to Workout tab
+# Helper: start a fresh blank session in the isolated sample profile.
+# Leaves the active workout's exercise picker open for the caller.
+- runFlow: ../setup/reset-sample.yaml
+- scrollUntilVisible:
+    element:
+      id: start-empty-workout
+    direction: DOWN
+    centerElement: true
 - tapOn:
-    text: "Workout.*"
-- waitForAnimationToEnd
-
-# Start an empty workout
+    id: start-empty-workout
+- extendedWaitUntil:
+    visible:
+      id: finish-workout-btn
+    timeout: 10000
 - tapOn:
-    id: "start-empty-workout"
-- waitForAnimationToEnd
-
-# Assert active workout
+    id: add-exercise-btn
 - assertVisible:
-    id: "finish-workout-btn"
-
-# Tap add exercise
-- tapOn:
-    id: "add-exercise-btn"
+    id: exercise-search

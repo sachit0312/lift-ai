@@ -1,9 +1,13 @@
+import preferences from 'expo-sqlite/kv-store';
 import { setItem } from '../../../modules/shared-user-defaults';
 import {
   clearRestTimerSnapshot,
+  clearLocalRestTimer,
   createRestTimerSessionId,
   createRestTimerSnapshot,
   readRestTimerSnapshot,
+  readLocalRestTimer,
+  writeLocalRestTimer,
   writeRestTimerSnapshot,
   type RestTimerSnapshot,
 } from '../restTimerSnapshot';
@@ -32,6 +36,10 @@ function validSnapshot(overrides: Partial<RestTimerSnapshot> = {}): RestTimerSna
 describe('restTimerSnapshot', () => {
   beforeEach(() => {
     __resetStore();
+    const values = new Map<string, string>();
+    jest.mocked(preferences.getItemSync).mockImplementation(key => values.get(key) ?? null);
+    jest.mocked(preferences.setItemSync).mockImplementation((key, value) => { values.set(key, String(value)); });
+    jest.mocked(preferences.removeItemSync).mockImplementation(key => values.delete(key));
     jest.clearAllMocks();
   });
 
@@ -89,5 +97,19 @@ describe('restTimerSnapshot', () => {
     clearRestTimerSnapshot();
 
     expect(readRestTimerSnapshot()).toBeNull();
+  });
+
+  it('keeps workout ownership separate from the native rewritten snapshot', () => {
+    writeLocalRestTimer({ version: 1, workoutId: 'workout-1', exerciseId: 'row-1', exerciseName: 'Rows', sessionId: 'session-1', endTimeMs: 2_000_000, updatedAtMs: 1_700_000 });
+    writeRestTimerSnapshot(validSnapshot({ writer: 'intent', endTimeMs: 2_000_000 }));
+    expect(readLocalRestTimer()).toMatchObject({ workoutId: 'workout-1', exerciseId: 'row-1' });
+    clearLocalRestTimer();
+    expect(readLocalRestTimer()).toBeNull();
+    expect(readRestTimerSnapshot()?.endTimeMs).toBe(2_000_000);
+  });
+
+  it('rejects malformed workout ownership', () => {
+    preferences.setItemSync('liftai_local_rest_timer', JSON.stringify({ version: 1, workoutId: '', exerciseId: 'row-1' }));
+    expect(readLocalRestTimer()).toBeNull();
   });
 });

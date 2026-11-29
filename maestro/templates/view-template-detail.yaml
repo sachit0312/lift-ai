@@ -1,25 +1,48 @@
 appId: com.sachitgoyal.liftai
 ---
-# View template detail and verify rest timer
-
-# Navigate to Templates tab
+# Read, change, and remove a routine exercise without starting a workout.
+- runFlow: ../setup/reset-sample.yaml
+- scrollUntilVisible:
+    element:
+      id: open-routines
+    direction: DOWN
 - tapOn:
-    text: "Templates"
-
-# Create a new template
-- tapOn:
-    id: "create-template-fab"
-
-# Wait for template to be created and navigate
+    id: open-routines
+- extendedWaitUntil:
+    visible: Upper body.*
+    timeout: 10000
+- tapOn: Upper body.*
 - extendedWaitUntil:
     visible:
-      text: "No exercises yet"
-    timeout: 3000
-
-# Verify no "TEMPLATE NAME" label
-- assertNotVisible:
-    text: "TEMPLATE NAME"
-
-# Add exercise button exists
+      id: template-add-exercise-btn
+    timeout: 10000
+- assertVisible: Bench Press
 - assertVisible:
-    id: "template-add-exercise-btn"
+    id: warmup-value-0
+- assertVisible:
+    id: sets-value-0
+- assertVisible:
+    id: rest-value-0
+- tapOn:
+    id: warmup-increase-0
+- assertVisible: 2 warmup
+- tapOn:
+    id: sets-increase-0
+- assertVisible: 4 working
+- tapOn:
+    id: rest-increase-0
+- assertVisible: 1:45 rest
+- scrollUntilVisible:
+    element:
+      id: remove-btn-2
+    direction: DOWN
+    centerElement: true
+- tapOn:
+    id: remove-btn-2
+- assertVisible: Remove Exercise
+- tapOn: Remove
+- extendedWaitUntil:
+    notVisible: Lateral Raise
+    timeout: 10000
+- assertVisible:
+    id: start-routine-btn

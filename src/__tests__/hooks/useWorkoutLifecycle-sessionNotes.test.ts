@@ -84,7 +84,6 @@ function makeBlock(exerciseId = 'ex-1'): ExerciseBlock {
         rpe: '',
         tag: 'working',
         is_completed: true,
-        previous: null,
       },
     ],
     lastTime: null,

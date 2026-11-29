@@ -1,0 +1,45 @@
+appId: com.sachitgoyal.liftai
+tags:
+  - helper
+---
+# Only an explicitly identified practice workout can be discarded here.
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: "sample-active-workout|open-account|login-email"
+    timeout: 20000
+- runFlow:
+    when:
+      visible:
+        id: sample-active-workout
+    file: discard-active.yaml
+- runFlow:
+    when:
+      visible:
+        id: login-email
+    commands:
+      - tapOn:
+          id: sample-profile-btn
+- extendedWaitUntil:
+    visible:
+      id: open-account
+    timeout: 20000
+- tapOn:
+    id: open-account
+- runFlow:
+    when:
+      visible: Explore sample profile
+    commands:
+      - tapOn: Explore sample profile
+      - tapOn:
+          id: open-account
+- assertVisible: Leave sample profile
+- tapOn:
+    id: reset-sample-btn
+- tapOn:
+    text: Reset sample workouts
+    above: Cancel
+- extendedWaitUntil:
+    visible:
+      id: start-upcoming-workout
+    timeout: 20000

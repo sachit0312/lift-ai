@@ -1,0 +1,65 @@
+appId: com.sachitgoyal.liftai
+---
+- runFlow: ../setup/reset-sample.yaml
+- tapOn:
+    id: start-upcoming-workout
+- tapOn:
+    id: open-workout-order
+- tapOn: Move Bench Press down
+- tapOn:
+    id: done-workout-order
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: finish-workout-btn
+    timeout: 10000
+- tapOn:
+    id: open-workout-order
+- assertVisible:
+    text: Move Seated Cable Row down
+    above:
+      text: Move Bench Press down
+- tapOn:
+    id: done-workout-order
+- tapOn:
+    id: check-0-1
+- tapOn: Reduce rest by 15 seconds
+- tapOn: Reduce rest by 15 seconds
+- tapOn: Collapse Seated Cable Row
+- tapOn: Expand Bench Press
+- tapOn:
+    id: check-1-1
+- assertVisible:
+    id: rest-owner
+    text: Seated Cable Row
+- assertVisible:
+    id: rest-countdown
+- tapOn: Skip rest
+- assertNotVisible:
+    id: rest-countdown
+- tapOn:
+    id: finish-workout-btn
+- tapOn:
+    id: confirm-finish-workout
+- assertVisible: Workout saved
+- tapOn: Done
+- runFlow:
+    when:
+      visible: 'Keep the original routine\?'
+    commands:
+      - tapOn: Keep routine
+- tapOn:
+    id: tab-progress
+- tapOn:
+    id: progress-journal-tab
+- tapOn:
+    text: Upper body.*
+    index: 0
+- assertVisible:
+    text: Seated Cable Row.*
+    above:
+      text: Bench Press.*
+- assertVisible: 'Working, 100 lb, 8 reps, RPE .*'
+- tapOn: Bench Press
+- assertVisible: 'Working, 150 lb, 8 reps, RPE .*'

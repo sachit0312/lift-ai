@@ -7,9 +7,14 @@ import {
   scheduleRestNotification,
   resetRestProgressBaseline,
 } from '../services/liveActivity';
-import { readRestTimerSnapshot } from '../services/restTimerSnapshot';
+import {
+  clearLocalRestTimer, createRestTimerSessionId, readLocalRestTimer,
+  readRestTimerSnapshot, writeLocalRestTimer,
+} from '../services/restTimerSnapshot';
+import type { Workout } from '../types/database';
 
 interface UseRestTimerOptions {
+  workoutRef?: React.MutableRefObject<Workout | null>;
   onRestEnd: () => void;
   onRestUpdate: (
     isResting: boolean, endTime: number, restingExerciseId?: string, totalSeconds?: number,
@@ -38,9 +43,13 @@ interface UseRestTimerReturn {
   startRestTimer: (seconds: number, exerciseName: string, exerciseId: string) => number;
   adjustRestTimer: (delta: number) => void;
   dismissRest: () => void;
+  hasActiveRest: () => boolean;
+  restoreRestTimer: (workoutId: string, exerciseIds: string[]) => {
+    endTime: number; exerciseId: string; totalSeconds: number; sessionId: string;
+  } | null;
 }
 
-export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): UseRestTimerReturn {
+export function useRestTimer({ onRestEnd, onRestUpdate, workoutRef }: UseRestTimerOptions): UseRestTimerReturn {
   const [restTotal, setRestTotal] = useState(0);
   const [restExerciseName, setRestExerciseName] = useState('');
   const [restExerciseId, setRestExerciseId] = useState('');
@@ -58,6 +67,8 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
   const restExerciseIdRef = useRef('');
   const restTotalRef = useRef(0);
   const restSessionIdRef = useRef('');
+  const restWorkoutIdRef = useRef('');
+  const restExerciseNameRef = useRef('');
 
   // Keep callback refs stable so the interval closure always calls the latest version
   const onRestEndRef = useRef(onRestEnd);
@@ -79,6 +90,9 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
     restExerciseIdRef.current = '';
     restTotalRef.current = 0;
     restSessionIdRef.current = '';
+    restWorkoutIdRef.current = '';
+    restExerciseNameRef.current = '';
+    try { clearLocalRestTimer(); } catch (e) { Sentry.captureException(e); }
     setIsResting(false);
     setCurrentEndTime(0);
     setRestTotal(0);
@@ -89,6 +103,29 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
     if (vibrate) {
       try { Vibration.vibrate([0, 200, 100, 200]); } catch {}
     }
+  }, []);
+
+  const startCountdownInterval = useCallback(() => {
+    if (restRef.current) clearInterval(restRef.current);
+    restRef.current = setInterval(() => {
+      const remaining = Math.max(0, Math.round((currentEndTimeRef.current - Date.now()) / 1000));
+      if (remaining <= 0) endRest(!wasBackgroundedRef.current);
+    }, 1000);
+  }, [endRest]);
+
+  const persistLocalTimer = useCallback((endTime: number) => {
+    if (!restWorkoutIdRef.current || !restSessionIdRef.current) return;
+    try {
+      writeLocalRestTimer({
+        version: 1,
+        workoutId: restWorkoutIdRef.current,
+        exerciseId: restExerciseIdRef.current,
+        exerciseName: restExerciseNameRef.current,
+        sessionId: restSessionIdRef.current,
+        endTimeMs: endTime,
+        updatedAtMs: Date.now(),
+      });
+    } catch (e) { Sentry.captureException(e); }
   }, []);
 
   // ─── Start rest timer ───
@@ -103,16 +140,19 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
     // This is a NEW rest, so drop the previous rest's progress-bar denominator. Without this
     // a +15s-extended rest leaves its inflated max in place and the next (shorter) rest renders
     // as partly elapsed on the lock screen.
-    restSessionIdRef.current = resetRestProgressBaseline();
+    restSessionIdRef.current = resetRestProgressBaseline() || createRestTimerSessionId();
     const total = seconds;
     restTotalRef.current = total;
     restExerciseIdRef.current = exerciseId;
+    restWorkoutIdRef.current = workoutRef?.current?.id ?? '';
+    restExerciseNameRef.current = exerciseName;
     setRestTotal(total);
     setRestExerciseName(exerciseName);
     setRestExerciseId(exerciseId);
 
     const endTime = Date.now() + total * 1000;
     currentEndTimeRef.current = endTime;
+    persistLocalTimer(endTime);
     setIsResting(true);
     setCurrentEndTime(endTime);
 
@@ -125,20 +165,48 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
     scheduleRestNotification(total);
 
     // Interval computes remaining from absolute endTime (Fix 7+8: aligns with lock screen)
-    restRef.current = setInterval(() => {
-      const remaining = Math.max(0, Math.round((currentEndTimeRef.current - Date.now()) / 1000));
-
-      if (remaining <= 0) {
-        // Don't vibrate if this tick fired because iOS unfroze the interval on
-        // foreground return — the notification already alerted the user.
-        // Only vibrate when the timer naturally expires while the app is in
-        // the foreground (wasBackgroundedRef is false).
-        endRest(!wasBackgroundedRef.current);
-      }
-    }, 1000);
+    startCountdownInterval();
 
     return endTime;
-  }, [endRest]);
+  }, [startCountdownInterval, workoutRef, persistLocalTimer]);
+
+  const restoreRestTimer = useCallback((workoutId: string, exerciseIds: string[]) => {
+    try {
+      const local = readLocalRestTimer();
+      const snapshot = readRestTimerSnapshot();
+      const external = local && snapshot?.sessionId === local.sessionId
+        && snapshot.updatedAtMs >= local.updatedAtMs ? snapshot : null;
+      const endTime = external ? (external.isActive ? external.endTimeMs : 0) : local?.endTimeMs ?? 0;
+      if (!local || local.workoutId !== workoutId || !exerciseIds.includes(local.exerciseId) || endTime <= Date.now()) {
+        // A completed workout, expired timer, or stale profile must not leak rest into this one.
+        clearLocalRestTimer();
+        if (local || snapshot) stopRestTimerActivity();
+        return null;
+      }
+      if (external && external.endTimeMs !== local.endTimeMs) {
+        writeLocalRestTimer({ ...local, endTimeMs: external.endTimeMs, updatedAtMs: external.updatedAtMs });
+      }
+      const remaining = Math.max(1, Math.ceil((endTime - Date.now()) / 1000));
+      endingRef.current = false;
+      wasBackgroundedRef.current = false;
+      restSessionIdRef.current = local.sessionId;
+      restWorkoutIdRef.current = local.workoutId;
+      restExerciseIdRef.current = local.exerciseId;
+      restExerciseNameRef.current = local.exerciseName;
+      restTotalRef.current = remaining;
+      currentEndTimeRef.current = endTime;
+      setRestExerciseId(local.exerciseId);
+      setRestExerciseName(local.exerciseName);
+      setRestTotal(remaining);
+      setCurrentEndTime(endTime);
+      setIsResting(true);
+      startCountdownInterval();
+      return { endTime, exerciseId: local.exerciseId, totalSeconds: remaining, sessionId: local.sessionId };
+    } catch (e) {
+      Sentry.captureException(e);
+      return null;
+    }
+  }, [startCountdownInterval]);
 
   // ─── Adjust timer (+/-15s) ───
   const adjustRestTimer = useCallback((delta: number) => {
@@ -150,6 +218,7 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
       endRest(true);
     } else {
       currentEndTimeRef.current = newEndTime;
+      persistLocalTimer(newEndTime);
       setCurrentEndTime(newEndTime);
       // The progress-bar denominator only grows, so the bar never jumps backwards on -15s.
       if (delta > 0) {
@@ -163,12 +232,14 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
       // list retitled the lock screen to a different exercise for the remainder of the rest.
       onRestUpdateRef.current(true, newEndTime, restExerciseIdRef.current, restTotalRef.current);
     }
-  }, [endRest]);
+  }, [endRest, persistLocalTimer]);
 
   // ─── Dismiss/skip rest ───
   const dismissRest = useCallback(() => {
     endRest(false);
   }, [endRest]);
+
+  const hasActiveRest = useCallback(() => currentEndTimeRef.current > Date.now(), []);
 
   // ─── Track background state ───
   useEffect(() => {
@@ -188,16 +259,22 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
         // ─── Resync rest timer on foreground return ───
         if (restRef.current !== null) {
           try {
+            const local = readLocalRestTimer();
             const snapshot = readRestTimerSnapshot();
-            if (snapshot?.sessionId === restSessionIdRef.current) {
+            if (snapshot?.sessionId === restSessionIdRef.current &&
+                (!local || snapshot.updatedAtMs >= local.updatedAtMs)) {
               if (!snapshot.isActive || snapshot.endTimeMs <= Date.now()) {
                 endRest(false);
                 return;
               }
               currentEndTimeRef.current = snapshot.endTimeMs;
-              restTotalRef.current = snapshot.maxRestSeconds;
+              persistLocalTimer(snapshot.endTimeMs);
               setCurrentEndTime(snapshot.endTimeMs);
-              setRestTotal(snapshot.maxRestSeconds);
+              const remaining = Math.max(1, Math.ceil((snapshot.endTimeMs - Date.now()) / 1000));
+              // This is the same live JS rest receiving an intent edit. Cold restore above
+              // deliberately seeds a fresh denominator from remaining time instead.
+              restTotalRef.current = Math.max(restTotalRef.current, snapshot.maxRestSeconds || 0, remaining);
+              setRestTotal(restTotalRef.current);
             }
           } catch (e: unknown) {
             Sentry.captureException(e);
@@ -223,7 +300,7 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
       }
     });
     return () => subscription.remove();
-  }, [endRest]);
+  }, [endRest, persistLocalTimer]);
 
   // Clean up on unmount.
   //
@@ -240,6 +317,7 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
       if (restRef.current) {
         clearInterval(restRef.current);
         restRef.current = null;
+        try { clearLocalRestTimer(); } catch (e) { Sentry.captureException(e); }
         // Synchronous; it routes its own failures to Sentry internally.
         try { stopRestTimerActivity(); } catch (e) { Sentry.captureException(e); }
       }
@@ -255,5 +333,7 @@ export function useRestTimer({ onRestEnd, onRestUpdate }: UseRestTimerOptions): 
     startRestTimer,
     adjustRestTimer,
     dismissRest,
+    hasActiveRest,
+    restoreRestTimer,
   };
 }

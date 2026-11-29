@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useRef } from 'react';
 import {
-  View, Text, FlatList, TouchableOpacity, Alert, StyleSheet, Platform,
-  Modal, TextInput, KeyboardAvoidingView, ActivityIndicator,
+  View, Text, FlatList, TouchableOpacity, Alert, StyleSheet,
+  Modal, TextInput, KeyboardAvoidingView, ActivityIndicator, RefreshControl, Pressable,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Sentry from '@sentry/react-native';
@@ -11,7 +11,8 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { TemplatesStackParamList } from '../navigation/TabNavigator';
 import { colors, spacing, fontSize, fontWeight, borderRadius, layout, modalStyles } from '../theme';
 import { getAllTemplates, createTemplate, deleteTemplate, getTemplateExerciseCountsBatch } from '../services/database';
-import { deleteTemplateFromSupabase } from '../services/sync';
+import { deleteTemplateFromSupabase, fireAndForgetSync } from '../services/sync';
+import { formatDate } from '../utils/format';
 import type { Template } from '../types/database';
 
 interface TemplateWithCount extends Template {
@@ -25,75 +26,83 @@ export default function TemplatesScreen() {
   const [templates, setTemplates] = useState<TemplateWithCount[]>([]);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTemplateName, setNewTemplateName] = useState('');
+  const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
-  const hasLoadedOnce = useRef(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const listRequest = useRef(0);
+  const createInFlight = useRef(false);
 
-  const loadTemplates = useCallback(() => {
-    if (!hasLoadedOnce.current) setLoading(true);
-    getAllTemplates().then(async (ts) => {
-      const countsMap = await getTemplateExerciseCountsBatch(ts.map(t => t.id));
-      const withCounts = ts.map((t) => ({
-        ...t,
-        exerciseCount: countsMap.get(t.id) ?? 0,
-      }));
-      setTemplates(withCounts);
-    }).catch((e: unknown) => {
-      if (__DEV__) console.error('Failed to load templates', e);
-      Sentry.captureException(e);
-    })
-      .finally(() => { setLoading(false); hasLoadedOnce.current = true; });
+  const loadTemplates = useCallback(async (refresh = false) => {
+    const request = ++listRequest.current;
+    setRefreshing(refresh);
+    setLoadError(false);
+    try {
+      const rows = await getAllTemplates();
+      const counts = await getTemplateExerciseCountsBatch(rows.map(template => template.id));
+      if (request === listRequest.current) {
+        setTemplates(rows.map(template => ({ ...template, exerciseCount: counts.get(template.id) ?? 0 })));
+      }
+    } catch (error) {
+      Sentry.captureException(error);
+      if (request === listRequest.current) setLoadError(true);
+    } finally {
+      if (request === listRequest.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    }
   }, []);
 
-  useFocusEffect(
-    useCallback(() => {
-      loadTemplates();
-    }, [loadTemplates]),
-  );
+  useFocusEffect(useCallback(() => {
+    void loadTemplates();
+    return () => { listRequest.current += 1; };
+  }, [loadTemplates]));
 
-  const handleCreate = () => {
-    if (Platform.OS === 'ios') {
-      Alert.prompt('New Template', 'Enter a name', (name) => {
-        if (name && name.trim()) {
-          createTemplate(name.trim()).then((t) => {
-            navigation.navigate('TemplateDetail', { templateId: t.id, templateName: t.name });
-          }).catch((e) => {
-            if (__DEV__) console.error('Failed to create template', e);
-            Sentry.captureException(e);
-            Alert.alert('Error', 'Failed to create template. Please try again.');
-          });
-        }
-      });
-    } else {
-      setNewTemplateName('');
-      setShowCreateModal(true);
+  const createAndOpenTemplate = async (name: string) => {
+    if (createInFlight.current) return;
+    createInFlight.current = true;
+    setCreating(true);
+    try {
+      const template = await createTemplate(name);
+      fireAndForgetSync();
+      setShowCreateModal(false);
+      navigation.navigate('TemplateDetail', { templateId: template.id, templateName: template.name });
+    } catch (error) {
+      Sentry.captureException(error);
+      Alert.alert('Error', 'Couldn’t create routine. Please try again.');
+    } finally {
+      createInFlight.current = false;
+      setCreating(false);
     }
   };
 
+  const handleCreate = () => {
+    setNewTemplateName('');
+    setShowCreateModal(true);
+  };
+
   const handleCreateConfirm = () => {
-    const name = newTemplateName.trim() || 'Untitled Template';
-    setShowCreateModal(false);
-    createTemplate(name).then((t) => {
-      navigation.navigate('TemplateDetail', { templateId: t.id, templateName: t.name });
-    }).catch((e) => {
-      if (__DEV__) console.error('Failed to create template', e);
-      Sentry.captureException(e);
-      Alert.alert('Error', 'Failed to create template. Please try again.');
-    });
+    const name = newTemplateName.trim();
+    if (!name) return;
+    void createAndOpenTemplate(name);
   };
 
   const handleLongPress = useCallback((template: Template) => {
-    Alert.alert('Delete Template', `Delete "${template.name}"?`, [
+    Alert.alert('Delete routine', `Delete "${template.name}"?`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Delete',
         style: 'destructive',
         onPress: () => {
-          deleteTemplate(template.id).then(loadTemplates).catch((e) => {
-            if (__DEV__) console.error('Failed to delete template', e);
-            Sentry.captureException(e);
-            Alert.alert('Error', 'Failed to delete template. Please try again.');
+          deleteTemplate(template.id).then(() => {
+            void loadTemplates();
+            return deleteTemplateFromSupabase(template.id);
+          }).catch((error) => {
+            Sentry.captureException(error);
+            Alert.alert('Error', 'Couldn’t delete routine. Please try again.');
           });
-          deleteTemplateFromSupabase(template.id);
         },
       },
     ]);
@@ -104,8 +113,10 @@ export default function TemplatesScreen() {
       style={styles.swipeDeleteAction}
       onPress={() => handleLongPress(item)}
       activeOpacity={0.7}
+      accessibilityRole="button"
+      accessibilityLabel={`Delete ${item.name}`}
     >
-      <Ionicons name="trash-outline" size={22} color={colors.white} />
+      <Ionicons name="trash-outline" size={22} color={colors.background} />
       <Text style={styles.swipeDeleteText}>Delete</Text>
     </TouchableOpacity>
   ), [handleLongPress]);
@@ -116,76 +127,112 @@ export default function TemplatesScreen() {
       overshootRight={false}
     >
       <TouchableOpacity
-        style={styles.card}
+        style={styles.templateRow}
         onPress={() => navigation.navigate('TemplateDetail', { templateId: item.id, templateName: item.name })}
         onLongPress={() => handleLongPress(item)}
-        activeOpacity={0.7}
+        accessibilityRole="button"
       >
-        <View style={styles.cardBody}>
-          <Text style={styles.cardTitle}>{item.name}</Text>
-          <Text style={styles.cardSub}>
-            {item.exerciseCount} exercise{item.exerciseCount !== 1 ? 's' : ''} · Updated {new Date(item.updated_at).toLocaleDateString()}
+        <View style={styles.templateBody}>
+          <Text style={styles.templateTitle}>{item.name}</Text>
+          <Text style={styles.templateMeta}>
+            {item.exerciseCount} {item.exerciseCount === 1 ? 'exercise' : 'exercises'} · Updated {formatDate(item.updated_at)}
           </Text>
         </View>
-        <Ionicons name="chevron-forward" size={20} color={colors.textMuted} />
+        <Text style={styles.editLink}>Edit</Text>
       </TouchableOpacity>
     </Swipeable>
   ), [navigation, handleLongPress, renderSwipeActions]);
 
-  if (loading) {
-    return (
-      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: colors.background }}>
-        <ActivityIndicator color={colors.primary} size="large" />
-      </View>
-    );
-  }
-
   return (
     <View style={styles.container}>
       <FlatList
-        data={templates}
+        data={templates.filter(template => template.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))}
         keyExtractor={(t) => t.id}
         renderItem={renderItem}
-        contentContainerStyle={templates.length === 0 ? styles.emptyContainer : styles.list}
-        ListEmptyComponent={
-          <View style={styles.emptyState}>
-            <Ionicons name="documents-outline" size={48} color={colors.textMuted} />
-            <Text style={styles.emptyTitle}>No Templates Yet</Text>
-            <Text style={styles.emptySub}>
-              Create your first workout template to get started.
-            </Text>
-          </View>
+        contentContainerStyle={styles.list}
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={() => loadTemplates(true)} tintColor={colors.primaryLight} />
         }
-      />
-      <TouchableOpacity style={styles.fab} onPress={handleCreate} activeOpacity={0.8} testID="create-template-fab">
-        <Ionicons name="add" size={28} color={colors.white} />
-      </TouchableOpacity>
-
-      <Modal visible={showCreateModal} transparent animationType="fade" onRequestClose={() => setShowCreateModal(false)}>
-        <KeyboardAvoidingView behavior="padding" style={modalStyles.overlay}>
-          <TouchableOpacity style={modalStyles.overlay} activeOpacity={1} onPress={() => setShowCreateModal(false)}>
-            <TouchableOpacity activeOpacity={1} style={modalStyles.card}>
-              <Text style={modalStyles.title}>New Template</Text>
+        ListHeaderComponent={
+          <View style={styles.listHeader}>
+            <Text accessibilityRole="header" style={styles.title}>Routines</Text>
+            <TouchableOpacity
+              style={[styles.newButton, creating && styles.newButtonDisabled]}
+              onPress={handleCreate}
+              disabled={creating}
+              accessibilityRole="button"
+              accessibilityState={{ busy: creating, disabled: creating }}
+              testID="create-template-fab"
+            >
+              <Ionicons name="add" size={19} color={colors.background} />
+              <Text style={styles.newButtonText}>New routine</Text>
+            </TouchableOpacity>
+            <View style={styles.searchContainer}>
+              <Ionicons name="search-outline" size={18} color={colors.textSecondary} />
               <TextInput
-                style={modalStyles.input}
-                value={newTemplateName}
-                onChangeText={setNewTemplateName}
-                placeholder="Template name"
-                placeholderTextColor={colors.textMuted}
-                autoFocus
-                onSubmitEditing={handleCreateConfirm}
-                testID="template-name-input"
+                style={styles.searchInput}
+                value={search}
+                onChangeText={setSearch}
+                placeholder="Search routines"
+                placeholderTextColor={colors.textSecondary}
+                accessibilityLabel="Search routines"
+                testID="template-search"
               />
-              <View style={modalStyles.actions}>
-                <TouchableOpacity style={modalStyles.cancelBtn} onPress={() => setShowCreateModal(false)}>
-                  <Text style={modalStyles.cancelText}>Cancel</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={[modalStyles.confirmBtn, { backgroundColor: colors.primary }]} onPress={handleCreateConfirm} testID="template-create-btn">
-                  <Text style={modalStyles.confirmText}>Create</Text>
+              {search ? <TouchableOpacity onPress={() => setSearch('')} style={styles.clearSearch} accessibilityLabel="Clear routine search"><Ionicons name="close" size={18} color={colors.textSecondary} /></TouchableOpacity> : null}
+            </View>
+            {loadError && (
+              <View style={styles.statusRow}>
+                <Text style={styles.statusText}>
+                  {templates.length > 0 ? 'Couldn’t refresh routines.' : 'Couldn’t load routines.'}
+                </Text>
+                <TouchableOpacity style={styles.retry} accessibilityRole="button" onPress={() => loadTemplates(true)}>
+                  <Text style={styles.retryText}>Retry</Text>
                 </TouchableOpacity>
               </View>
-            </TouchableOpacity>
-          </TouchableOpacity>
+            )}
+          </View>
+        }
+        ListEmptyComponent={loading ? (
+          <ActivityIndicator style={styles.emptyState} color={colors.primaryLight} accessibilityLabel="Loading routines" />
+        ) : !loadError && !refreshing ? (
+          <View style={styles.emptyState}>
+            <Text style={styles.emptyTitle}>{search ? 'No matching routines' : 'No routines yet'}</Text>
+            <Text style={styles.templateMeta}>{search ? 'Try a different name.' : 'Create a routine to set up your exercises, sets, and rest.'}</Text>
+          </View>
+        ) : null}
+      />
+
+      <Modal visible={showCreateModal} transparent animationType="fade" onRequestClose={() => { if (!creating) setShowCreateModal(false); }}>
+        <KeyboardAvoidingView behavior="padding" style={modalStyles.overlay}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => { if (!creating) setShowCreateModal(false); }}
+            accessible={false}
+            importantForAccessibility="no"
+            testID="create-routine-backdrop"
+          />
+          <View style={modalStyles.card}>
+            <Text style={modalStyles.title}>New routine</Text>
+            <TextInput
+              style={modalStyles.input}
+              value={newTemplateName}
+              onChangeText={setNewTemplateName}
+              placeholder="Routine name"
+              placeholderTextColor={colors.textMuted}
+              accessibilityLabel="Routine name"
+              autoFocus
+              onSubmitEditing={handleCreateConfirm}
+              testID="template-name-input"
+            />
+            <View style={modalStyles.actions}>
+              <TouchableOpacity style={modalStyles.cancelBtn} onPress={() => setShowCreateModal(false)} disabled={creating}>
+                <Text style={modalStyles.cancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[modalStyles.confirmBtn, { backgroundColor: colors.primary, opacity: newTemplateName.trim() && !creating ? 1 : 0.5 }]} onPress={handleCreateConfirm} disabled={!newTemplateName.trim() || creating} testID="template-create-btn">
+                <Text style={modalStyles.confirmText}>{creating ? 'Creating…' : 'Create'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
         </KeyboardAvoidingView>
       </Modal>
     </View>
@@ -198,55 +245,48 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
   },
   list: {
+    flexGrow: 1,
     padding: layout.screenPaddingH,
     paddingBottom: 100,
   },
-  emptyContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
+  listHeader: { gap: spacing.md, paddingBottom: spacing.lg },
+  title: { color: colors.text, fontSize: fontSize.title, fontWeight: fontWeight.medium, marginTop: spacing.sm },
+  searchContainer: { flexDirection: 'row', alignItems: 'center', minHeight: layout.inputHeight, paddingLeft: spacing.md, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: borderRadius.md },
+  searchInput: { flex: 1, color: colors.text, minHeight: layout.touchMin, marginLeft: spacing.sm, fontSize: fontSize.md },
+  clearSearch: { minWidth: layout.touchMin, minHeight: layout.touchMin, alignItems: 'center', justifyContent: 'center' },
   emptyState: {
-    alignItems: 'center',
-    paddingHorizontal: spacing.xl,
+    marginTop: spacing.lg,
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
   },
   emptyTitle: {
-    color: colors.text,
-    fontSize: fontSize.xl,
-    fontWeight: fontWeight.bold,
-    marginTop: spacing.lg,
-  },
-  emptySub: {
-    color: colors.textSecondary,
-    fontSize: fontSize.md,
-    textAlign: 'center',
-    marginTop: spacing.sm,
-    lineHeight: 22,
-  },
-  card: {
-    backgroundColor: colors.surface,
-    borderRadius: borderRadius.lg,
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: layout.cardGap,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  cardBody: {
-    flex: 1,
-    padding: spacing.md,
-    paddingLeft: spacing.md,
-  },
-  cardTitle: {
     color: colors.text,
     fontSize: fontSize.lg,
     fontWeight: fontWeight.semibold,
   },
-  cardSub: {
+  templateRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingVertical: spacing.md,
+    minHeight: layout.touchMin,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
+  templateBody: {
+    flex: 1,
+    gap: spacing.xs,
+  },
+  templateTitle: {
+    color: colors.text,
+    fontSize: fontSize.lg,
+    fontWeight: fontWeight.semibold,
+  },
+  editLink: { color: colors.primary, fontSize: fontSize.sm, fontWeight: fontWeight.semibold, minHeight: layout.touchMin, textAlignVertical: 'center' },
+  templateMeta: {
     color: colors.textSecondary,
     fontSize: fontSize.sm,
-    marginTop: spacing.xs,
+    fontVariant: ['tabular-nums'],
   },
   swipeDeleteAction: {
     backgroundColor: colors.error,
@@ -254,28 +294,36 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     width: 80,
     borderRadius: borderRadius.lg,
-    marginBottom: layout.cardGap,
   },
   swipeDeleteText: {
-    color: colors.white,
+    color: colors.background,
     fontSize: fontSize.xs,
     fontWeight: fontWeight.semibold,
     marginTop: spacing.xxs,
   },
-  fab: {
-    position: 'absolute',
-    right: spacing.lg,
-    bottom: spacing.lg,
-    width: 58,
-    height: 58,
-    borderRadius: 29,
+  newButton: {
+    alignSelf: 'stretch',
+    flexDirection: 'row',
+    gap: spacing.xs,
+    minHeight: layout.buttonHeight,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: borderRadius.md,
     backgroundColor: colors.primary,
     alignItems: 'center',
     justifyContent: 'center',
-    elevation: 8,
-    shadowColor: colors.primary,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.4,
-    shadowRadius: 12,
   },
+  newButtonDisabled: { opacity: 0.6 },
+  newButtonText: { color: colors.background, fontSize: fontSize.md, fontWeight: fontWeight.semibold },
+  statusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.sm,
+    backgroundColor: colors.surfaceLight,
+    borderRadius: borderRadius.md,
+  },
+  statusText: { flex: 1, color: colors.text, fontSize: fontSize.sm },
+  retry: { minHeight: layout.touchMin, minWidth: layout.touchMin, paddingHorizontal: spacing.sm, justifyContent: 'center' },
+  retryText: { color: colors.primaryLight, fontWeight: fontWeight.semibold, fontSize: fontSize.sm },
 });

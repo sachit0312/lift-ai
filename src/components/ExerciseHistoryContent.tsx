@@ -1,295 +1,309 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, ScrollView, StyleSheet, Dimensions, ActivityIndicator } from 'react-native';
+import { View, Text, ScrollView, StyleSheet, ActivityIndicator, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LineChart } from 'react-native-chart-kit';
 import { colors, spacing, fontSize, fontWeight, borderRadius } from '../theme';
-import { getExerciseHistory, getE1RMSummary } from '../services/database';
+import { getExerciseHistory } from '../services/database';
 import { calculateEstimated1RM } from '../utils/oneRepMax';
-import { getSetTagLabel, getSetTagColor } from '../utils/setTagUtils';
+import { parseWorkoutTime } from '../utils/format';
+import { loggedRpe } from '../utils/setTagUtils';
+import HistorySetMarker from './HistorySetMarker';
 import * as Sentry from '@sentry/react-native';
-import type { Exercise, SetTag } from '../types/database';
+import type { Exercise, WorkoutSet } from '../types/database';
 
 interface Props {
   exercise: Exercise;
+  embedded?: boolean;
+  refreshRevision?: number;
 }
 
-interface DataPoint {
-  date: string;
-  best1RM: number;
-}
+const CHART_SESSION_LIMIT = 5;
+const CHART_MIN_SESSIONS = 3;
+const CHART_WINDOW_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-interface VolumePoint {
-  date: string;
+type LoadedSet = WorkoutSet & { weight: number; reps: number };
+
+interface HistorySession {
+  id: string;
+  date: Date;
+  sets: LoadedSet[];
+  bestSetValue: number;
+  bestSet?: LoadedSet;
+  heaviestLoad: number;
+  mostReps: number;
   volume: number;
 }
 
-interface RecentSession {
-  date: string;
-  sets: { weight: number; reps: number; tag: SetTag; rpe: number | null; set_number: number }[];
-}
-
-function thinLabels<T extends { date: string }>(items: T[]): string[] {
-  if (items.length <= 8) return items.map(d => d.date);
-  const step = Math.ceil(items.length / 6);
-  return items.map((d, i) => (i % step === 0 || i === items.length - 1) ? d.date : '');
-}
-
 interface HistoryData {
-  chartData: DataPoint[];
-  volumeData: VolumePoint[];
-  prValue: number;
-  prDateFormatted: string;
-  currentE1rm: number;
-  recentSessions: RecentSession[];
-  isPlateaued: boolean;
+  primarySessions: HistorySession[];
+  volumeSessions: HistorySession[];
+  recentSessions: HistorySession[];
+  hasOlder: boolean;
 }
 
-const EMPTY_DATA: HistoryData = {
-  chartData: [],
-  volumeData: [],
-  prValue: 0,
-  prDateFormatted: '',
-  currentE1rm: 0,
-  recentSessions: [],
-  isPlateaued: false,
-};
-
-function isCompletedWorkingSet(s: { is_completed: boolean | number; weight: number | null; reps: number | null; tag: string }): boolean {
-  return !!(s.is_completed && s.weight && s.reps && s.tag !== 'warmup');
+function colorWithOpacity(hex: string, opacity: number): string {
+  const value = hex.replace('#', '');
+  const [red, green, blue] = [0, 2, 4].map(index => parseInt(value.slice(index, index + 2), 16));
+  return `rgba(${red}, ${green}, ${blue}, ${opacity})`;
 }
 
-export default function ExerciseHistoryContent({ exercise }: Props) {
-  const [loading, setLoading] = useState(false);
-  const [data, setData] = useState<HistoryData>(EMPTY_DATA);
+function isCompletedLoadedSet(set: WorkoutSet, bodyweight: boolean): set is LoadedSet {
+  return set.is_completed
+    && set.weight != null && Number.isFinite(set.weight) && (bodyweight ? set.weight >= 0 : set.weight > 0)
+    && set.reps != null && Number.isFinite(set.reps) && set.reps > 0;
+}
+
+function formatSessionDate(date: Date): string {
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
+export default function ExerciseHistoryContent({ exercise, embedded = false, refreshRevision = 0 }: Props) {
+  const bodyweight = exercise.type === 'bodyweight';
+  const [result, setResult] = useState<{ exerciseId: string; data: HistoryData | null } | null>(null);
+  const [chartWidth, setChartWidth] = useState(0);
+  const [showAllSessions, setShowAllSessions] = useState(false);
+  const [showVolume, setShowVolume] = useState(false);
+  const [selectedPoint, setSelectedPoint] = useState<number | null>(null);
+  const [openSession, setOpenSession] = useState<string | null>(null);
+  const [historyLimit, setHistoryLimit] = useState(20);
 
   useEffect(() => {
+    setShowAllSessions(false);
+    setShowVolume(false);
+    setHistoryLimit(20);
+    setOpenSession(null);
+    setSelectedPoint(null);
+  }, [exercise.id, bodyweight]);
+
+  useEffect(() => {
+    const exerciseId = exercise.id;
+    let cancelled = false;
+    setResult(null);
+
     async function loadData() {
-    setLoading(true);
-    try {
-      const history = await getExerciseHistory(exercise.id, 20);
+      try {
+        const now = Date.now();
+        const cutoff = now - CHART_WINDOW_DAYS * DAY_MS;
+        const [history, eligibleHistory, volumeHistory] = await Promise.all([
+          getExerciseHistory(exerciseId, historyLimit + 1, { requireLoadedWorkingSet: true, includeZeroLoad: bodyweight, includeDrop: true }),
+          getExerciseHistory(exerciseId, CHART_SESSION_LIMIT, { requireLoadedWorkingSet: true, includeZeroLoad: bodyweight, maxReps: bodyweight ? undefined : 10, since: new Date(cutoff).toISOString(), until: new Date(now).toISOString() }),
+          getExerciseHistory(exerciseId, CHART_SESSION_LIMIT, { requireLoadedWorkingSet: true, includeZeroLoad: bodyweight, includeDrop: true, since: new Date(cutoff).toISOString(), until: new Date(now).toISOString() }),
+        ]);
+        if (cancelled) return;
 
-      const pointsWithDate: { point: DataPoint; fullDate: Date }[] = history
-        .map((h) => {
-          const completedSets = h.sets.filter(isCompletedWorkingSet);
-          if (completedSets.length === 0) return null;
-          const estimates = completedSets.map(s => {
-            const rpe = s.tag === 'failure' ? 10 : s.rpe;
-            return calculateEstimated1RM(s.weight ?? 0, s.reps ?? 0, rpe);
-          }).filter(v => isFinite(v) && v > 0);
-          if (estimates.length === 0) return null;
-          const best = Math.max(...estimates);
-          const d = new Date(h.workout.started_at);
-          return { point: { date: `${d.getMonth() + 1}/${d.getDate()}`, best1RM: Math.round(best) }, fullDate: d };
-        })
-        .filter(Boolean)
-        .reverse() as { point: DataPoint; fullDate: Date }[];
+        const toSessions = (items: typeof history) => items.flatMap(({ workout, sets }): HistorySession[] => {
+          const date = new Date(parseWorkoutTime(workout.started_at));
+          const completedSets = sets.filter((set): set is LoadedSet => isCompletedLoadedSet(set, bodyweight));
+          const volumeSets = completedSets.filter(set => set.tag !== 'warmup');
+          const workingSets = completedSets.filter(set => set.tag === 'working' || set.tag === 'failure');
+          if (!Number.isFinite(date.getTime()) || volumeSets.length === 0) return [];
 
-      const chartData = pointsWithDate.map(p => p.point);
-
-      // Volume data: sum weight * reps for all completed sets per session
-      const volumeData: VolumePoint[] = history
-        .map((h) => {
-          const completedSets = h.sets.filter(isCompletedWorkingSet);
-          if (completedSets.length === 0) return null;
-          const volume = completedSets.reduce((sum, s) => {
-            const v = (s.weight ?? 0) * (s.reps ?? 0);
-            return sum + (isFinite(v) ? v : 0);
-          }, 0);
-          const d = new Date(h.workout.started_at);
-          return { date: `${d.getMonth() + 1}/${d.getDate()}`, volume };
-        })
-        .filter(Boolean)
-        .reverse() as VolumePoint[];
-
-      // Plateau detection
-      let isPlateaued = false;
-      if (chartData.length >= 5) {
-        const recentMax = Math.max(...chartData.slice(-5).map(p => p.best1RM));
-        const fiveAgo = chartData[chartData.length - 5].best1RM;
-        isPlateaued = recentMax <= fiveAgo;
-      }
-
-      let prValue = 0;
-      let prDateFormatted = '';
-      let currentE1rm = 0;
-      if (pointsWithDate.length > 0) {
-        let prEntry = pointsWithDate[0];
-        for (let i = 1; i < pointsWithDate.length; i++) {
-          if (pointsWithDate[i].point.best1RM > prEntry.point.best1RM) {
-            prEntry = pointsWithDate[i];
+          let bestSetValue = 0;
+          let bestSet: LoadedSet | undefined;
+          let heaviestLoad = 0;
+          let mostReps = 0;
+          let volume = 0;
+          for (const set of volumeSets) {
+            volume += bodyweight ? set.reps : set.weight * set.reps;
           }
-        }
-        prValue = prEntry.point.best1RM;
-        prDateFormatted = prEntry.fullDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+          for (const set of workingSets) {
+            const rpe = set.tag === 'failure' ? 10 : set.rpe;
+            const value = bodyweight ? set.reps : set.reps <= 10 ? calculateEstimated1RM(set.weight, set.reps, rpe) : 0;
+            if (Number.isFinite(value) && value > bestSetValue) { bestSetValue = value; bestSet = set; }
+            heaviestLoad = Math.max(heaviestLoad, set.weight);
+            mostReps = Math.max(mostReps, set.reps);
+          }
 
-        // Single-scan summary returns best + current + confidence in one JOIN.
-        // Only `current` is consumed here, but the function is reusable for callers
-        // that need the full triple (PR detection paths still use the separate fns).
-        //
-        // `summary.best` is intentionally NOT used as prValue here — the chart-window
-        // JS calc overrides RPE to 10 for `failure`-tagged sets (line 76 above),
-        // whereas the DB-side calculateEstimated1RM reads rpe directly (NULL for
-        // failure rows per migration). The values can diverge for users with
-        // failure-tagged history; keep the JS-derived prValue authoritative for
-        // the chart-aligned banner.
-        const summary = await getE1RMSummary(exercise.id);
-        if (summary && summary.current != null) currentE1rm = Math.round(summary.current);
-      }
+          if (!Number.isFinite(volume)) return [];
+          return [{
+            id: workout.id,
+            date,
+            sets: completedSets.sort((a, b) => a.set_number - b.set_number),
+            bestSetValue: Math.round(bestSetValue),
+            bestSet,
+            heaviestLoad,
+            mostReps,
+            volume,
+          }];
+        }).sort((a, b) => b.date.getTime() - a.date.getTime());
+        const sessions = toSessions(history.slice(0, historyLimit));
+        const eligibleSessions = toSessions(eligibleHistory);
 
-      const recentSessions = history.slice(0, 5).map(h => {
-        const completedSets = h.sets
-          .filter(isCompletedWorkingSet)
-          .sort((a, b) => a.set_number - b.set_number)
-          .map(s => ({
-            weight: s.weight!,
-            reps: s.reps!,
-            tag: s.tag,
-            rpe: s.rpe,
-            set_number: s.set_number,
-          }));
-        if (completedSets.length === 0) return null;
-        return {
-          date: new Date(h.workout.started_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-          sets: completedSets,
+        const inWindow = ({ date }: HistorySession) => {
+          const timestamp = date.getTime();
+          return timestamp >= cutoff && timestamp <= now;
         };
-      }).filter(Boolean).slice(0, 3) as RecentSession[];
+        const primarySessions = eligibleSessions.filter(session => session.bestSetValue > 0 && inWindow(session)).slice(0, CHART_SESSION_LIMIT).reverse();
+        const volumeSessions = toSessions(volumeHistory).filter(inWindow).slice(0, CHART_SESSION_LIMIT).reverse();
 
-      setData({ chartData, volumeData, prValue, prDateFormatted, currentE1rm, recentSessions, isPlateaued });
-    } catch (e) {
-      Sentry.captureException(e);
-    } finally {
-      setLoading(false);
+        if (!cancelled) {
+          setResult({ exerciseId, data: { primarySessions, volumeSessions, recentSessions: sessions, hasOlder: history.length > historyLimit } });
+        }
+      } catch (error) {
+        Sentry.captureException(error);
+        if (!cancelled) setResult({ exerciseId, data: null });
+      }
     }
-    }
+
     loadData();
-  }, [exercise.id]);
+    return () => { cancelled = true; };
+  }, [exercise.id, bodyweight, historyLimit, refreshRevision]);
 
-  const screenWidth = Dimensions.get('window').width - spacing.md * 2;
-
-  if (loading) {
+  if (result?.exerciseId !== exercise.id) {
     return <ActivityIndicator color={colors.primary} style={{ marginTop: spacing.xl }} />;
   }
 
+  if (!result.data) return <Text style={styles.noData}>Couldn’t load workout history. Reopen this exercise to retry.</Text>;
+
+  const { primarySessions, volumeSessions, recentSessions, hasOlder } = result.data;
+  const chartSessions = showVolume ? volumeSessions : primarySessions;
+  const chartLabels = chartSessions.map(({ date }) => `${date.getMonth() + 1}/${date.getDate()}`);
+  const missingSessions = CHART_MIN_SESSIONS - chartSessions.length;
+  const firstSession = chartSessions[0];
+  const pointIndex = selectedPoint != null && selectedPoint < chartSessions.length ? selectedPoint : chartSessions.length - 1;
+  const pointSession = chartSessions[pointIndex];
+  const displayedSessions = showAllSessions ? recentSessions : recentSessions.slice(0, 3);
+  const metricValue = (session: HistorySession) => showVolume ? session.volume : session.bestSetValue;
+  const metricUnit = bodyweight ? 'reps' : 'lb';
+  const primaryLabel = bodyweight ? 'Best reps' : 'Estimated 1RM';
+  const secondaryLabel = bodyweight ? 'Total reps' : 'Session volume';
+  const ContentContainer = embedded ? View : ScrollView;
+
   return (
-    <ScrollView style={styles.body} showsVerticalScrollIndicator={false}>
-      {data.prValue > 0 && data.chartData.length >= 3 && (
-        <View style={styles.prBanner}>
-          <View style={styles.prHeader}>
-            <Ionicons name="trophy" size={20} color={colors.warning} />
-            <Text style={styles.prLabel}>Estimated 1RM</Text>
-          </View>
-          <Text style={styles.prValue}>{data.prValue} lb</Text>
-          <Text style={styles.prSubtext}>Best · {data.prDateFormatted}</Text>
-          {data.currentE1rm > 0 && data.currentE1rm < data.prValue * 0.95 && (
-            <View style={styles.currentRow}>
-              <Text style={styles.currentValue}>Recent form: {data.currentE1rm} lb</Text>
+    <ContentContainer style={embedded ? styles.embeddedBody : styles.body}>
+      <View style={styles.metricSwitcher}>
+        {[primaryLabel, secondaryLabel].map((label, index) => <TouchableOpacity key={label}
+          accessibilityRole="tab" accessibilityState={{ selected: showVolume === !!index }}
+          style={[styles.metricButton, showVolume === !!index && styles.metricButtonActive]}
+          onPress={() => { setShowVolume(!!index); setSelectedPoint(null); }} testID={index ? 'metric-volume' : 'metric-primary'}>
+          <Text style={[styles.metricText, showVolume === !!index && styles.metricTextActive]}>{label}</Text>
+        </TouchableOpacity>)}
+      </View>
+      {missingSessions <= 0 ? (
+        <View
+          onLayout={({ nativeEvent }) => setChartWidth(Math.floor(nativeEvent.layout.width))}
+          testID="exercise-chart-group"
+        >
+          <View style={styles.trendSummary}>
+            <View style={styles.trendReading}>
+              <Text style={styles.trendValue}>{metricValue(pointSession).toLocaleString()}<Text style={styles.trendUnit}> {metricUnit}</Text></Text>
+              <Text style={styles.trendLabel}>{formatSessionDate(pointSession.date)} · {showVolume ? bodyweight ? 'Total completed reps' : 'Session volume' : bodyweight ? 'Most reps in one set' : pointSession.bestSet ? `${pointSession.bestSet.weight} lb × ${pointSession.bestSet.reps} @ ${pointSession.bestSet.tag === 'failure' ? 10 : pointSession.bestSet.rpe ?? '—'}` : primaryLabel}</Text>
             </View>
-          )}
-        </View>
-      )}
-
-      {data.isPlateaued && data.chartData.length >= 5 && (
-        <View style={styles.plateauBanner} testID="plateau-badge">
-          <Ionicons name="trending-down" size={16} color={colors.warning} />
-          <Text style={styles.plateauText}>Plateau — 1RM unchanged for 5 sessions</Text>
-        </View>
-      )}
-
-      {data.chartData.length >= 3 ? (
-        <View style={styles.chartContainer}>
-          <Text style={styles.sectionTitle}>1RM Progression</Text>
-          <LineChart
-            data={{
-              labels: thinLabels(data.chartData),
-              datasets: [{ data: data.chartData.map(d => d.best1RM) }],
-            }}
-            width={screenWidth}
-            height={180}
-            chartConfig={{
-              backgroundColor: colors.surface,
-              backgroundGradientFrom: colors.surface,
-              backgroundGradientTo: colors.surface,
-              decimalPlaces: 0,
-              color: (opacity = 1) => `rgba(124, 92, 252, ${opacity})`,
-              labelColor: () => colors.textMuted,
-              propsForDots: { r: '4', strokeWidth: '2', stroke: colors.primaryLight },
-            }}
-            bezier
-            style={{ borderRadius: borderRadius.md }}
-          />
+            {pointIndex > 0 && <View style={styles.trendComparison}>
+              <Text style={styles.trendChange}>{metricValue(pointSession) >= metricValue(firstSession) ? '+' : ''}{(metricValue(pointSession) - metricValue(firstSession)).toLocaleString()} {metricUnit}</Text>
+              <Text style={styles.trendLabel}>since {formatSessionDate(firstSession.date)}</Text>
+            </View>}
+          </View>
+          <View style={styles.chartContainer}>
+            {chartWidth > 0 && (
+              <View accessible accessibilityRole="summary"
+                accessibilityLabel={`${showVolume ? secondaryLabel : primaryLabel}: ${chartSessions.map(session => `${formatSessionDate(session.date)} ${metricValue(session)} ${metricUnit}`).join(', ')}`}>
+              <LineChart
+                data={{
+                  labels: chartLabels,
+                  datasets: [{ data: chartSessions.map(metricValue) }],
+                }}
+                width={chartWidth}
+                height={180}
+                onDataPointClick={({ index }) => setSelectedPoint(index)}
+                chartConfig={{
+                  backgroundColor: colors.surface,
+                  backgroundGradientFrom: colors.surface,
+                  backgroundGradientTo: colors.surface,
+                  decimalPlaces: 0,
+                  color: (opacity = 1) => colorWithOpacity(colors.primary, opacity),
+                  labelColor: () => colors.textSecondary,
+                  propsForDots: { r: '4', strokeWidth: '2', stroke: colors.background },
+                }}
+                style={{ borderRadius: borderRadius.md }}
+              />
+              </View>
+            )}
+          </View>
         </View>
       ) : (
-        <Text style={styles.noData}>
-          {data.chartData.length === 0
-            ? 'No workout data yet'
-            : `${3 - data.chartData.length} more session${3 - data.chartData.length === 1 ? '' : 's'} needed for chart`}
-        </Text>
-      )}
-
-      {data.volumeData.length >= 3 && (
-        <View style={styles.chartContainer}>
-          <Text style={styles.sectionTitle}>Volume Progression</Text>
-          <LineChart
-            data={{
-              labels: thinLabels(data.volumeData),
-              datasets: [{ data: data.volumeData.map(d => d.volume) }],
-            }}
-            width={screenWidth}
-            height={180}
-            chartConfig={{
-              backgroundColor: colors.surface,
-              backgroundGradientFrom: colors.surface,
-              backgroundGradientTo: colors.surface,
-              decimalPlaces: 0,
-              color: (opacity = 1) => `rgba(82, 199, 124, ${opacity})`,
-              labelColor: () => colors.textMuted,
-              propsForDots: { r: '4', strokeWidth: '2', stroke: colors.success },
-            }}
-            bezier
-            style={{ borderRadius: borderRadius.md }}
-          />
+        <View style={styles.sparseState}>
+          <Text style={styles.sparseTitle}>{chartSessions.length === 0 && recentSessions.length > 0 ? showVolume ? 'No volume sessions in the last 30 days' : bodyweight ? 'No best-rep sessions in the last 30 days' : 'No estimated 1RM sessions in the last 30 days' : chartSessions.length === 0 ? 'No workout data yet' : `${missingSessions} more recent session${missingSessions === 1 ? '' : 's'} needed for chart`}</Text>
+          <Text style={styles.sparseDescription}>{chartSessions.length === 0 && recentSessions.length > 0 ? 'Earlier logged sets are below.' : `Log three ${showVolume ? 'completed' : 'working'} sessions in 30 days to see a trend.`}</Text>
+          {chartSessions.map(session => <View key={session.id} style={styles.sparseRow}>
+            <Text style={styles.sessionDate}>{formatSessionDate(session.date)}</Text>
+            <Text style={styles.sessionSetDetail}>{metricValue(session)} {metricUnit}</Text>
+          </View>)}
         </View>
       )}
 
-      {data.recentSessions.length > 0 && (
+      {recentSessions.length > 0 && (
         <View style={styles.recentSection}>
-          <Text style={styles.sectionTitle}>Recent Performances</Text>
-          {data.recentSessions.map((session, i) => (
-            <View key={i} style={styles.sessionCard} testID={`session-row-${i}`}>
-              <Text style={styles.sessionDate} testID={`session-date-${i}`}>{session.date}</Text>
-              {session.sets.map((s, j) => (
-                <View key={j} style={styles.sessionSetRow}>
-                  <Text style={styles.sessionSetNum}>{s.set_number}.</Text>
+          <Text style={styles.sectionTitle}>Recent sessions</Text>
+          {displayedSessions.map((session, i) => (
+            <View key={session.id} style={styles.sessionCard} testID={`session-row-${i}`}>
+              <TouchableOpacity style={styles.sessionHeading} accessibilityRole="button" accessibilityState={{ expanded: openSession === session.id }}
+                onPress={() => setOpenSession(current => current === session.id ? null : session.id)}>
+                <Text style={styles.sessionDate} testID={`session-date-${i}`}>{formatSessionDate(session.date)}</Text>
+                <Text style={styles.sessionSummary}>{metricValue(session) > 0 ? `${metricValue(session).toLocaleString()} ${metricUnit}` : '—'}</Text>
+                <Ionicons name={openSession === session.id ? 'chevron-up' : 'chevron-down'} size={15} color={colors.textSecondary} />
+              </TouchableOpacity>
+              {openSession === session.id && session.sets.map((s) => (
+                <View key={s.id} style={styles.sessionSetRow}>
+                  <HistorySetMarker tag={s.tag} number={s.set_number} />
+                  <Text style={styles.sessionRpe}>{loggedRpe(s) == null ? '—' : `RPE ${loggedRpe(s)}`}</Text>
                   <Text style={styles.sessionSetDetail}>
-                    {s.weight}lb × {s.reps}
+                    {bodyweight && s.weight === 0 ? 'Bodyweight' : `${s.weight}lb`} × {s.reps}
                   </Text>
-                  {s.rpe != null && s.tag !== 'failure' && (
-                    <View style={[styles.sessionTagBadge, { backgroundColor: colors.info }]}>
-                      <Text style={styles.sessionTagText}>{s.rpe}</Text>
-                    </View>
-                  )}
-                  {s.tag && s.tag !== 'working' && (
-                    <View style={[styles.sessionTagBadge, { backgroundColor: getSetTagColor(s.tag) }]}>
-                      <Text style={styles.sessionTagText}>{getSetTagLabel(s.tag)}</Text>
-                    </View>
-                  )}
                 </View>
               ))}
             </View>
           ))}
+          {(recentSessions.length > 3 || hasOlder) && <TouchableOpacity
+            accessibilityRole="button"
+            style={styles.showMoreButton}
+            onPress={() => setShowAllSessions(value => !value)}
+            testID="toggle-older-performances"
+          >
+            <Text style={styles.showMoreText}>{showAllSessions ? 'Show recent only' : 'Show older sessions'}</Text>
+            <Ionicons name={showAllSessions ? 'chevron-up' : 'chevron-down'} size={17} color={colors.primary} />
+          </TouchableOpacity>}
+          {showAllSessions && hasOlder && <TouchableOpacity accessibilityRole="button" style={styles.showMoreButton}
+            onPress={() => setHistoryLimit(limit => limit + 20)} testID="load-older-performances">
+            <Text style={styles.showMoreText}>Load older sessions</Text>
+          </TouchableOpacity>}
         </View>
       )}
 
       <View style={{ height: spacing.xl }} />
-    </ScrollView>
+    </ContentContainer>
   );
 }
 
 const styles = StyleSheet.create({
+  volumeToggle: { minHeight: 64, marginTop: spacing.sm, paddingVertical: spacing.sm, borderTopColor: colors.border, borderTopWidth: StyleSheet.hairlineWidth, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  volumeLabel: { color: colors.textSecondary, fontSize: fontSize.sm },
+  volumeValue: { color: colors.text, fontSize: fontSize.md, fontWeight: fontWeight.semibold, marginTop: spacing.xs, fontVariant: ['tabular-nums'] },
+  metricSwitcher: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.lg },
+  metricButton: { minHeight: 44, justifyContent: 'center', paddingHorizontal: spacing.md, borderRadius: borderRadius.md, backgroundColor: colors.surface },
+  metricButtonActive: { backgroundColor: colors.primary },
+  metricText: { color: colors.textSecondary, fontSize: fontSize.sm, fontWeight: fontWeight.semibold },
+  metricTextActive: { color: colors.background },
+  sparseState: { marginTop: spacing.lg, padding: spacing.md, borderRadius: borderRadius.md, backgroundColor: colors.surface, gap: spacing.sm },
+  sparseTitle: { color: colors.text, fontSize: fontSize.md, fontWeight: fontWeight.semibold },
+  sparseDescription: { color: colors.textSecondary, fontSize: fontSize.sm, lineHeight: 19 },
+  sparseRow: { flexDirection: 'row', justifyContent: 'space-between', gap: spacing.md, borderTopColor: colors.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: spacing.sm },
+  trendSummary: { backgroundColor: colors.surface, borderRadius: borderRadius.md, padding: spacing.md, marginTop: spacing.md, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', gap: spacing.sm },
+  trendLabel: { color: colors.textSecondary, fontSize: fontSize.sm },
+  trendValue: { color: colors.text, fontSize: fontSize.xxl, fontWeight: fontWeight.bold, fontVariant: ['tabular-nums'] },
+  trendUnit: { color: colors.textSecondary, fontSize: fontSize.md, fontWeight: fontWeight.medium },
+  trendReading: { flex: 1 },
+  trendComparison: { alignItems: 'flex-end', flexShrink: 1 },
+  trendChange: { color: colors.primary, fontSize: fontSize.sm, fontWeight: fontWeight.semibold, textAlign: 'right', lineHeight: 18 },
+  showMoreButton: { minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.sm, marginBottom: spacing.sm },
+  showMoreText: { color: colors.primary, fontSize: fontSize.md, fontWeight: fontWeight.semibold },
+  chartPeriod: { color: colors.textSecondary, fontSize: fontSize.sm, marginBottom: spacing.sm },
   body: {
     flex: 1,
     paddingHorizontal: spacing.md,
   },
+  embeddedBody: { paddingBottom: spacing.md },
   prBanner: {
     backgroundColor: colors.surface,
     borderRadius: borderRadius.md,
@@ -351,6 +365,8 @@ const styles = StyleSheet.create({
   recentSection: {
     marginTop: spacing.lg,
   },
+  sessionHeading: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  sessionSummary: { flex: 1, textAlign: 'right', color: colors.text, fontVariant: ['tabular-nums'] },
   sessionCard: {
     backgroundColor: colors.surface,
     borderRadius: borderRadius.md,
@@ -366,28 +382,19 @@ const styles = StyleSheet.create({
   sessionSetRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: spacing.xxs,
+    gap: spacing.sm,
+    paddingVertical: spacing.xs,
   },
-  sessionSetNum: {
-    color: colors.textMuted,
+  sessionRpe: {
+    color: colors.textSecondary,
     fontSize: fontSize.sm,
-    width: spacing.lg,
+    minWidth: 52,
   },
   sessionSetDetail: {
     color: colors.text,
     fontSize: fontSize.md,
     fontWeight: fontWeight.medium,
     flex: 1,
-  },
-  sessionTagBadge: {
-    borderRadius: borderRadius.sm,
-    paddingHorizontal: spacing.xs,
-    paddingVertical: spacing.xxs,
-  },
-  sessionTagText: {
-    color: colors.white,
-    fontSize: fontSize.xs,
-    fontWeight: fontWeight.bold,
   },
   plateauBanner: {
     flexDirection: 'row',

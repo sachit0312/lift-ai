@@ -97,3 +97,7 @@ beforeAll(() => {
 afterAll(() => {
   console.error = originalError;
 });
+jest.mock('expo-sqlite/kv-store', () => ({
+  __esModule: true,
+  default: { getItemSync: jest.fn(() => null), setItemSync: jest.fn(), removeItemSync: jest.fn(), setItemAsync: jest.fn().mockResolvedValue(undefined) },
+}));

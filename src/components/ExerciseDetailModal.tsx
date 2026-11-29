@@ -14,6 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Sentry from '@sentry/react-native';
 import { colors, spacing, fontSize, fontWeight, borderRadius, layout, modalStyles } from '../theme';
 import { exerciseTypeColor } from '../utils/exerciseTypeColor';
+import { exerciseEquipmentLabel } from '../utils/exerciseEquipment';
 import {
   updateExerciseFormNotes,
   updateExerciseMachineNotes,
@@ -26,153 +27,176 @@ import { fireAndForgetSync } from '../services/sync';
 const ExerciseHistoryContent = React.lazy(() => import('./ExerciseHistoryContent'));
 import type { Exercise, ExerciseNotes, ExerciseWithNotes } from '../types/database';
 
+type NoteField = 'form_notes' | 'machine_notes';
+type PendingNoteWrite = { exercise: Exercise; field: NoteField; value: string; revision: number };
+
+const noteKey = (exerciseId: string, field: NoteField) => `${exerciseId}:${field}`;
+
 interface Props {
   visible: boolean;
   exercise: Exercise | null;
   onClose: () => void;
   onExerciseUpdated?: (exercise: ExerciseWithNotes) => void;
+  initialTab?: 'details' | 'history';
 }
 
-export default function ExerciseDetailModal({ visible, exercise, onClose, onExerciseUpdated }: Props) {
+export default function ExerciseDetailModal({ visible, exercise, onClose, onExerciseUpdated, initialTab = 'details' }: Props) {
   const [formNotes, setFormNotes] = useState('');
   const [machineNotes, setMachineNotes] = useState('');
   const [activeTab, setActiveTab] = useState<'details' | 'history'>('details');
-  const [loadedNotes, setLoadedNotes] = useState<ExerciseNotes>({ form_notes: null, machine_notes: null });
-  // True when the initial notes fetch failed. Inputs are stuck blank in that case, but
-  // blank-because-load-failed must never be treated as blank-because-no-notes-saved-yet —
-  // that would let a later edit silently overwrite real stored notes. So we disable
-  // editing until the modal is reopened and the fetch succeeds.
+  const [historyExerciseId, setHistoryExerciseId] = useState<string | null>(null);
+  const [loadedExerciseId, setLoadedExerciseId] = useState<string | null>(null);
+  const [notesLoading, setNotesLoading] = useState(false);
   const [notesLoadError, setNotesLoadError] = useState(false);
+  const [notesLoadAttempt, setNotesLoadAttempt] = useState(0);
+  const [failedWrites, setFailedWrites] = useState<PendingNoteWrite[]>([]);
+  const [closing, setClosing] = useState(false);
 
-  const formNotesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const machineNotesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingFormNotesRef = useRef<string | null>(null);
-  const pendingMachineNotesRef = useRef<string | null>(null);
-  // Dedupe alerts across a run of debounced save failures (e.g. offline while typing) —
-  // only the first failure since the last success surfaces an Alert.
-  const formSaveFailedRef = useRef(false);
-  const machineSaveFailedRef = useRef(false);
-  // Refs to avoid stale closures in flush/debounce callbacks
+  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const pendingWritesRef = useRef<Map<string, PendingNoteWrite>>(new Map());
+  const failedWritesRef = useRef<Map<string, PendingNoteWrite>>(new Map());
+  const latestRevisionRef = useRef<Map<string, number>>(new Map());
+  const notesByExerciseRef = useRef<Map<string, ExerciseNotes>>(new Map());
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const loadGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
+  const closeInFlightRef = useRef(false);
+  const alertedFailureKeysRef = useRef<Set<string>>(new Set());
   const exerciseRef = useRef(exercise);
   exerciseRef.current = exercise;
-  const loadedNotesRef = useRef(loadedNotes);
-  loadedNotesRef.current = loadedNotes;
+  const onExerciseUpdatedRef = useRef(onExerciseUpdated);
+  onExerciseUpdatedRef.current = onExerciseUpdated;
+
+  function publishFailures() {
+    if (mountedRef.current) setFailedWrites([...failedWritesRef.current.values()]);
+  }
+
+  function enqueueWrite(write: PendingNoteWrite) {
+    const key = noteKey(write.exercise.id, write.field);
+    if (pendingWritesRef.current.get(key)?.revision !== write.revision) return;
+    pendingWritesRef.current.delete(key);
+    const save = writeQueueRef.current.then(async () => {
+      try {
+        const value = write.value || null;
+        if (write.field === 'form_notes') await updateExerciseFormNotes(write.exercise.id, value);
+        else await updateExerciseMachineNotes(write.exercise.id, value);
+        fireAndForgetSync();
+        const hadFailure = failedWritesRef.current.delete(key);
+        alertedFailureKeysRef.current.delete(key);
+        if (hadFailure) publishFailures();
+        // A later keystroke may already be queued. Do not report this older
+        // value as current, even though its write completed successfully.
+        if (latestRevisionRef.current.get(key) === write.revision) {
+          const notes = { ...(notesByExerciseRef.current.get(write.exercise.id) ?? { form_notes: null, machine_notes: null }), [write.field]: value };
+          notesByExerciseRef.current.set(write.exercise.id, notes);
+          if (mountedRef.current) onExerciseUpdatedRef.current?.({ ...write.exercise, ...notes });
+        }
+      } catch (error) {
+        if (__DEV__) console.error(`updateExercise${write.field === 'form_notes' ? 'Form' : 'Machine'}Notes failed`, error);
+        Sentry.captureException(error);
+        if (latestRevisionRef.current.get(key) === write.revision) {
+          if (!pendingWritesRef.current.has(key)) pendingWritesRef.current.set(key, write);
+          failedWritesRef.current.set(key, write);
+          publishFailures();
+          if (!alertedFailureKeysRef.current.has(key)) {
+            alertedFailureKeysRef.current.add(key);
+            Alert.alert('Note not saved', `Couldn’t save notes for ${write.exercise.name}. Retry before closing.`);
+          }
+        }
+      }
+    });
+    // Keep the chain live after a failed write. Every error is handled above.
+    writeQueueRef.current = save.catch(error => { Sentry.captureException(error); });
+  }
+
+  async function flushPending(): Promise<boolean> {
+    for (const timer of timersRef.current.values()) clearTimeout(timer);
+    timersRef.current.clear();
+    for (const write of [...pendingWritesRef.current.values()]) enqueueWrite(write);
+    await writeQueueRef.current;
+    return pendingWritesRef.current.size === 0 && failedWritesRef.current.size === 0;
+  }
+
+  function scheduleWrite(field: NoteField, value: string) {
+    const currentExercise = exerciseRef.current;
+    if (!currentExercise || loadedExerciseId !== currentExercise.id || notesLoading || notesLoadError || closing) return;
+    const key = noteKey(currentExercise.id, field);
+    const revision = (latestRevisionRef.current.get(key) ?? 0) + 1;
+    latestRevisionRef.current.set(key, revision);
+    const write = { exercise: currentExercise, field, value, revision };
+    pendingWritesRef.current.set(key, write);
+    if (failedWritesRef.current.delete(key)) publishFailures();
+    const oldTimer = timersRef.current.get(key);
+    if (oldTimer) clearTimeout(oldTimer);
+    timersRef.current.set(key, setTimeout(() => {
+      timersRef.current.delete(key);
+      enqueueWrite(write);
+    }, 500));
+  }
 
   useEffect(() => {
-    if (!visible || !exercise) return;
-    setActiveTab('details');
+    setActiveTab(initialTab);
+    setHistoryExerciseId(initialTab === 'history' && visible && exercise ? exercise.id : null);
+    const generation = ++loadGenerationRef.current;
+    setLoadedExerciseId(null);
+    setFormNotes('');
+    setMachineNotes('');
     setNotesLoadError(false);
-    getUserExerciseNotes(exercise.id).then(n => {
+    setNotesLoading(!!visible && !!exercise);
+    if (!visible || !exercise) return () => { loadGenerationRef.current += 1; };
+    writeQueueRef.current.then(() => getUserExerciseNotes(exercise.id)).then(n => {
+      if (generation !== loadGenerationRef.current || exerciseRef.current?.id !== exercise.id) return;
       const notes = n ?? { form_notes: null, machine_notes: null };
-      setLoadedNotes(notes);
+      notesByExerciseRef.current.set(exercise.id, notes);
       setFormNotes(notes.form_notes ?? '');
       setMachineNotes(notes.machine_notes ?? '');
+      setLoadedExerciseId(exercise.id);
+      setNotesLoading(false);
     }).catch(e => {
+      if (generation !== loadGenerationRef.current || exerciseRef.current?.id !== exercise.id) return;
       if (__DEV__) console.error('getUserExerciseNotes failed', e);
       Sentry.captureException(e);
-      // Fields stay blank, but flagged as "failed to load" (not "nothing saved") so
-      // editing is disabled below rather than risking a save that wipes real notes.
       setNotesLoadError(true);
+      setNotesLoading(false);
     });
-  }, [visible, exercise?.id]);
+    return () => {
+      loadGenerationRef.current += 1;
+      void flushPending().catch(error => Sentry.captureException(error));
+    };
+  }, [visible, exercise?.id, initialTab, notesLoadAttempt]);
 
-  // Flush pending writes on unmount or close
   useEffect(() => {
     return () => {
-      flushPending();
+      mountedRef.current = false;
+      void flushPending().catch(error => Sentry.captureException(error));
     };
   }, []);
 
-  async function flushPending() {
-    if (formNotesTimerRef.current) {
-      clearTimeout(formNotesTimerRef.current);
-      formNotesTimerRef.current = null;
-    }
-    if (machineNotesTimerRef.current) {
-      clearTimeout(machineNotesTimerRef.current);
-      machineNotesTimerRef.current = null;
-    }
-    const currentExercise = exerciseRef.current;
-    const promises: Promise<void>[] = [];
-    if (pendingFormNotesRef.current !== null && currentExercise) {
-      promises.push(updateExerciseFormNotes(currentExercise.id, pendingFormNotesRef.current || null));
-      pendingFormNotesRef.current = null;
-    }
-    if (pendingMachineNotesRef.current !== null && currentExercise) {
-      promises.push(updateExerciseMachineNotes(currentExercise.id, pendingMachineNotesRef.current || null));
-      pendingMachineNotesRef.current = null;
-    }
-    if (promises.length > 0) {
-      const results = await Promise.allSettled(promises);
-      results.forEach(r => {
-        if (r.status === 'rejected') {
-          if (__DEV__) console.error('flushPending note write failed', r.reason);
-          Sentry.captureException(r.reason);
-        }
-      });
-      fireAndForgetSync();
-    }
-  }
-
-  const handleFormNotesChange = useCallback((text: string) => {
+  const handleFormNotesChange = (text: string) => {
+    if (!exerciseRef.current || loadedExerciseId !== exerciseRef.current.id || notesLoading || notesLoadError || closing) return;
     setFormNotes(text);
-    pendingFormNotesRef.current = text;
-    if (formNotesTimerRef.current) clearTimeout(formNotesTimerRef.current);
-    formNotesTimerRef.current = setTimeout(() => {
-      const ex = exerciseRef.current;
-      if (!ex) return;
-      updateExerciseFormNotes(ex.id, text || null).then(() => {
-        formSaveFailedRef.current = false;
-      }).catch(e => {
-        if (__DEV__) console.error('updateExerciseFormNotes failed', e);
-        Sentry.captureException(e);
-        // Debounced, so a flaky connection could fail on every keystroke — only
-        // alert once per run of failures, not on every save attempt.
-        if (!formSaveFailedRef.current) {
-          formSaveFailedRef.current = true;
-          Alert.alert('Note Not Saved', "Your form note couldn't be saved. Check your connection — it will keep retrying as you type.");
-        }
-      });
-      fireAndForgetSync();
-      pendingFormNotesRef.current = null;
-      if (onExerciseUpdated) {
-        const updatedNotes = { ...loadedNotesRef.current, form_notes: text || null };
-        setLoadedNotes(updatedNotes);
-        onExerciseUpdated({ ...ex, ...updatedNotes });
-      }
-    }, 500);
-  }, [onExerciseUpdated]);
+    scheduleWrite('form_notes', text);
+  };
 
-  const handleMachineNotesChange = useCallback((text: string) => {
+  const handleMachineNotesChange = (text: string) => {
+    if (!exerciseRef.current || loadedExerciseId !== exerciseRef.current.id || notesLoading || notesLoadError || closing) return;
     setMachineNotes(text);
-    pendingMachineNotesRef.current = text;
-    if (machineNotesTimerRef.current) clearTimeout(machineNotesTimerRef.current);
-    machineNotesTimerRef.current = setTimeout(() => {
-      const ex = exerciseRef.current;
-      if (!ex) return;
-      updateExerciseMachineNotes(ex.id, text || null).then(() => {
-        machineSaveFailedRef.current = false;
-      }).catch(e => {
-        if (__DEV__) console.error('updateExerciseMachineNotes failed', e);
-        Sentry.captureException(e);
-        if (!machineSaveFailedRef.current) {
-          machineSaveFailedRef.current = true;
-          Alert.alert('Note Not Saved', "Your machine note couldn't be saved. Check your connection — it will keep retrying as you type.");
-        }
-      });
-      fireAndForgetSync();
-      pendingMachineNotesRef.current = null;
-      if (onExerciseUpdated) {
-        const updatedNotes = { ...loadedNotesRef.current, machine_notes: text || null };
-        setLoadedNotes(updatedNotes);
-        onExerciseUpdated({ ...ex, ...updatedNotes });
-      }
-    }, 500);
-  }, [onExerciseUpdated]);
+    scheduleWrite('machine_notes', text);
+  };
 
   const handleClose = useCallback(async () => {
-    await flushPending();
-    onClose();
+    if (closeInFlightRef.current) return;
+    closeInFlightRef.current = true;
+    setClosing(true);
+    try {
+      const saved = await flushPending();
+      if (!mountedRef.current) return;
+      if (saved) onClose();
+      else setActiveTab('details');
+    } finally {
+      closeInFlightRef.current = false;
+      if (mountedRef.current) setClosing(false);
+    }
   }, [onClose]);
 
   if (!exercise) return null;
@@ -189,7 +213,7 @@ export default function ExerciseDetailModal({ visible, exercise, onClose, onExer
               <Text style={styles.exerciseName}>{exercise.name}</Text>
               <View style={styles.badgeRow}>
                 <View style={[styles.typeBadge, { backgroundColor: typeColor }]}>
-                  <Text style={styles.typeBadgeText}>{exercise.type}</Text>
+                  <Text style={styles.typeBadgeText}>{exerciseEquipmentLabel(exercise)}</Text>
                 </View>
                 {exercise.muscle_groups.length > 0 && (
                   <Text style={styles.muscleText}>
@@ -198,14 +222,24 @@ export default function ExerciseDetailModal({ visible, exercise, onClose, onExer
                 )}
               </View>
             </View>
-            <TouchableOpacity onPress={handleClose} style={styles.closeButton}>
-              <Ionicons name="close" size={24} color={colors.text} />
+            <TouchableOpacity
+              onPress={handleClose}
+              disabled={closing}
+              style={styles.closeButton}
+              accessibilityRole="button"
+              accessibilityLabel="Close exercise"
+              accessibilityState={{ busy: closing, disabled: closing }}
+              testID="close-exercise-btn"
+            >
+              {closing ? <ActivityIndicator color={colors.primary} /> : <Ionicons name="close" size={24} color={colors.text} />}
             </TouchableOpacity>
           </View>
 
           {/* Tab bar */}
           <View style={styles.tabBar}>
             <TouchableOpacity
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === 'details' }}
               style={[styles.tab, activeTab === 'details' && styles.tabActive]}
               onPress={() => setActiveTab('details')}
               testID="tab-details"
@@ -213,24 +247,47 @@ export default function ExerciseDetailModal({ visible, exercise, onClose, onExer
               <Text style={[styles.tabText, activeTab === 'details' && styles.tabTextActive]}>Details</Text>
             </TouchableOpacity>
             <TouchableOpacity
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === 'history' }}
               style={[styles.tab, activeTab === 'history' && styles.tabActive]}
-              onPress={() => setActiveTab('history')}
+              onPress={() => {
+                setHistoryExerciseId(exercise.id);
+                setActiveTab('history');
+              }}
               testID="tab-history"
             >
-              <Text style={[styles.tabText, activeTab === 'history' && styles.tabTextActive]}>History</Text>
+              <Text style={[styles.tabText, activeTab === 'history' && styles.tabTextActive]}>Progress</Text>
             </TouchableOpacity>
           </View>
 
           {/* Details tab — always mounted to preserve note editing state */}
           <View style={activeTab !== 'details' ? styles.hiddenTab : styles.visibleTab}>
               <ScrollView style={styles.body} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+                {notesLoading && <ActivityIndicator style={styles.notesLoading} color={colors.primary} accessibilityLabel="Loading exercise notes" />}
                 {/* Form Notes */}
                 {notesLoadError && (
                   <View style={styles.loadErrorBanner}>
                     <Ionicons name="warning-outline" size={14} color={colors.error} />
+                    <Text style={styles.loadErrorText}>Couldn’t load saved notes. Retry before editing.</Text>
+                    <TouchableOpacity style={styles.retryButton} onPress={() => setNotesLoadAttempt(attempt => attempt + 1)} accessibilityRole="button" accessibilityLabel="Retry loading exercise notes" testID="retry-load-exercise-notes-btn">
+                      <Text style={styles.retryText}>Retry</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+                {failedWrites.length > 0 && (
+                  <View style={styles.loadErrorBanner}>
                     <Text style={styles.loadErrorText}>
-                      Couldn't load saved notes. Editing is disabled — close and reopen to retry.
+                      {`Couldn’t save notes for ${[...new Set(failedWrites.map(write => write.exercise.name))].join(', ')}.`}
                     </Text>
+                    <TouchableOpacity
+                      style={styles.retryButton}
+                      onPress={() => { void flushPending().catch(error => Sentry.captureException(error)); }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Retry saving exercise notes"
+                      testID="retry-exercise-notes-btn"
+                    >
+                      <Text style={styles.retryText}>Retry</Text>
+                    </TouchableOpacity>
                   </View>
                 )}
                 <View style={styles.section}>
@@ -244,8 +301,8 @@ export default function ExerciseDetailModal({ visible, exercise, onClose, onExer
                   <TextInput
                     style={styles.notesInput}
                     multiline
-                    editable={!notesLoadError}
-                    value={formNotes}
+                    editable={!notesLoading && !notesLoadError && !closing && loadedExerciseId === exercise.id}
+                    value={loadedExerciseId === exercise.id ? formNotes : ''}
                     onChangeText={handleFormNotesChange}
                     placeholder="Grip width, foot position, cues..."
                     placeholderTextColor={colors.textMuted}
@@ -265,8 +322,8 @@ export default function ExerciseDetailModal({ visible, exercise, onClose, onExer
                   <TextInput
                     style={styles.notesInput}
                     multiline
-                    editable={!notesLoadError}
-                    value={machineNotes}
+                    editable={!notesLoading && !notesLoadError && !closing && loadedExerciseId === exercise.id}
+                    value={loadedExerciseId === exercise.id ? machineNotes : ''}
                     onChangeText={handleMachineNotesChange}
                     placeholder="Seat position, attachments, pin settings..."
                     placeholderTextColor={colors.textMuted}
@@ -278,16 +335,18 @@ export default function ExerciseDetailModal({ visible, exercise, onClose, onExer
               </ScrollView>
           </View>
 
-          {/* History tab — always mounted to avoid re-fetch on tab switch */}
-          <View style={activeTab !== 'history' ? styles.hiddenTab : styles.visibleTab}>
-            <Suspense fallback={
-              <View style={styles.historyFallback}>
-                <ActivityIndicator color={colors.primary} />
-              </View>
-            }>
-              <ExerciseHistoryContent exercise={exercise} />
-            </Suspense>
-          </View>
+          {/* Keep History mounted after the first visit to avoid a re-fetch on tab switch. */}
+          {visible && historyExerciseId === exercise.id && (
+            <View style={activeTab !== 'history' ? styles.hiddenTab : styles.visibleTab}>
+              <Suspense fallback={
+                <View style={styles.historyFallback}>
+                  <ActivityIndicator color={colors.primary} />
+                </View>
+              }>
+                <ExerciseHistoryContent exercise={exercise} />
+              </Suspense>
+            </View>
+          )}
         </View>
       </View>
     </Modal>
@@ -406,6 +465,9 @@ const styles = StyleSheet.create({
     color: colors.error,
     fontSize: fontSize.xs,
   },
+  notesLoading: { marginTop: spacing.lg },
+  retryButton: { minWidth: layout.touchMin, minHeight: layout.touchMin, alignItems: 'center', justifyContent: 'center' },
+  retryText: { color: colors.primary, fontSize: fontSize.sm, fontWeight: fontWeight.semibold },
   sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',

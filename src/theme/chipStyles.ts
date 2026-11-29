@@ -23,7 +23,7 @@ export const chipStyles = StyleSheet.create({
     fontWeight: fontWeight.medium,
   },
   chipTextActive: {
-    color: colors.white,
+    color: colors.background,
     fontWeight: fontWeight.semibold,
   },
   muscleGrid: {

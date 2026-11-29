@@ -12,6 +12,32 @@ interface UseNotesDebounceReturn {
 export function useNotesDebounce(): UseNotesDebounceReturn {
   const pendingNotesRef = useRef<Map<string, { notes: string }>>(new Map());
   const notesTimerRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const writes = useRef(new Map<string, Promise<void>>());
+  const generation = useRef(0);
+
+  function persist(exerciseId: string) {
+    const pending = pendingNotesRef.current.get(exerciseId);
+    if (!pending) return;
+    pendingNotesRef.current.delete(exerciseId);
+    const previous = writes.current.get(exerciseId);
+    const scheduledGeneration = generation.current;
+    const write = () => {
+      if (generation.current === scheduledGeneration) return updateExerciseMachineNotes(exerciseId, pending.notes || null).then(fireAndForgetSync);
+      return Promise.resolve();
+    };
+    const result = (previous ? previous.catch(() => {}).then(write) : write())
+      .catch(error => {
+        if (generation.current === scheduledGeneration && !pendingNotesRef.current.has(exerciseId) && writes.current.get(exerciseId) === result) {
+          pendingNotesRef.current.set(exerciseId, pending);
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (writes.current.get(exerciseId) === result) writes.current.delete(exerciseId);
+      });
+    writes.current.set(exerciseId, result);
+    result.catch(e => Sentry.captureException(e));
+  }
 
   // On unmount: flush pending writes BEFORE cancelling timers, so notes
   // typed within the debounce window aren't lost. Writes are fire-and-forget
@@ -19,20 +45,7 @@ export function useNotesDebounce(): UseNotesDebounceReturn {
   // on their own and Sentry catches any errors.
   useEffect(() => {
     return () => {
-      for (const [exerciseId, { notes }] of pendingNotesRef.current.entries()) {
-        updateExerciseMachineNotes(exerciseId, notes || null).catch(e =>
-          Sentry.captureException(e),
-        );
-      }
-      // Match the debounce timer path: trigger Supabase sync after note writes.
-      if (pendingNotesRef.current.size > 0) {
-        fireAndForgetSync();
-      }
-      pendingNotesRef.current.clear();
-      for (const timerId of notesTimerRef.current.values()) {
-        clearTimeout(timerId);
-      }
-      notesTimerRef.current.clear();
+      flushPendingNotes().catch(e => Sentry.captureException(e));
     };
   }, []);
 
@@ -42,17 +55,12 @@ export function useNotesDebounce(): UseNotesDebounceReturn {
     }
     notesTimerRef.current.clear();
 
-    const promises: Promise<unknown>[] = [];
-    for (const [exerciseId, { notes }] of pendingNotesRef.current.entries()) {
-      promises.push(
-        updateExerciseMachineNotes(exerciseId, notes || null).catch(e => Sentry.captureException(e))
-      );
-    }
-    await Promise.allSettled(promises);
-    pendingNotesRef.current.clear();
+    for (const exerciseId of [...pendingNotesRef.current.keys()]) persist(exerciseId);
+    await Promise.all(writes.current.values());
   }
 
   function clearPendingNotes() {
+    generation.current += 1;
     for (const timerId of notesTimerRef.current.values()) {
       clearTimeout(timerId);
     }
@@ -67,12 +75,7 @@ export function useNotesDebounce(): UseNotesDebounceReturn {
     if (existing) clearTimeout(existing);
 
     const timerId = setTimeout(() => {
-      const pending = pendingNotesRef.current.get(exerciseId);
-      if (pending) {
-        updateExerciseMachineNotes(exerciseId, pending.notes || null).catch(e => Sentry.captureException(e));
-        pendingNotesRef.current.delete(exerciseId);
-        fireAndForgetSync();
-      }
+      persist(exerciseId);
       notesTimerRef.current.delete(exerciseId);
     }, 500);
 

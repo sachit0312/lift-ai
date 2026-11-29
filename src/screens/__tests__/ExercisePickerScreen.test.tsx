@@ -8,12 +8,13 @@ jest.mock('../../services/database', () => ({
   getAllExercises: jest.fn().mockResolvedValue([]),
   createExercise: jest.fn().mockResolvedValue({ id: 'new-1', name: 'Test' }),
   addExerciseToTemplate: jest.fn().mockResolvedValue(undefined),
+  getTemplateExercises: jest.fn().mockResolvedValue([]),
   upsertExerciseNote: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock('../../services/sync', () => ({
-  syncToSupabase: jest.fn().mockResolvedValue(undefined),
-  pullUpcomingWorkout: jest.fn().mockResolvedValue(undefined),
+  syncTemplateExerciseChanges: jest.fn().mockResolvedValue(undefined),
+  fireAndForgetSync: jest.fn(),
 }));
 
 const mockGoBack = jest.fn();
@@ -137,6 +138,7 @@ describe('ExercisePickerScreen', () => {
     await act(async () => {
       fireEvent.changeText(getByTestId('exercise-name-input'), 'Test Exercise');
       fireEvent.changeText(getByTestId('exercise-notes-input'), 'Keep elbows tucked');
+      fireEvent.press(getByTestId('muscle-Chest'));
     });
 
     await act(async () => { fireEvent.press(getByTestId('save-exercise-btn')); });
@@ -145,5 +147,34 @@ describe('ExercisePickerScreen', () => {
       expect.not.objectContaining({ notes: expect.anything() })
     );
     expect(upsertExerciseNote).toHaveBeenCalledWith(expect.any(String), 'form_notes', 'Keep elbows tucked');
+  });
+
+  it('saves a selected plate-loaded exercise using the weighted wire type', async () => {
+    const view = render(<ExercisePickerScreen />);
+    fireEvent.press(await view.findByTestId('create-exercise-toggle'));
+    fireEvent.changeText(view.getByTestId('exercise-name-input'), 'Machine row');
+    expect(view.getByTestId('equipment-machine').props.accessibilityState.selected).toBe(true);
+    fireEvent.press(view.getByTestId('equipment-plate_loaded'));
+    fireEvent.press(view.getByTestId('muscle-Back'));
+    await act(async () => { fireEvent.press(view.getByTestId('save-exercise-btn')); });
+    expect(createExercise).toHaveBeenCalledWith(expect.objectContaining({ type: 'weighted', description: 'Equipment: Plate-loaded' }));
+  });
+
+  it('retries routine membership without recreating an exercise', async () => {
+    (addExerciseToTemplate as jest.Mock).mockRejectedValueOnce(new Error('SQLite busy'));
+    const view = render(<ExercisePickerScreen />);
+    await view.findByTestId('create-exercise-toggle');
+    fireEvent.press(view.getByTestId('create-exercise-toggle'));
+    fireEvent.changeText(view.getByTestId('exercise-name-input'), 'Cable row');
+    fireEvent.press(view.getByTestId('muscle-Back'));
+
+    await act(async () => { fireEvent.press(view.getByTestId('save-exercise-btn')); });
+    expect(createExercise).toHaveBeenCalledTimes(1);
+    expect(mockGoBack).not.toHaveBeenCalled();
+
+    await act(async () => { fireEvent.press(view.getByTestId('save-exercise-btn')); });
+    expect(createExercise).toHaveBeenCalledTimes(1);
+    expect(addExerciseToTemplate).toHaveBeenCalledTimes(2);
+    expect(mockGoBack).toHaveBeenCalledTimes(1);
   });
 });

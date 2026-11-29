@@ -22,7 +22,7 @@ export function recomputeSessionBestE1RM(
   let best = originalBest;
 
   for (const s of sets) {
-    if (!s.is_completed) continue;
+    if (!s.is_completed || s.tag === 'warmup') continue;
     if (excludeSetId !== undefined && s.id === excludeSetId) continue;
 
     const weight = Number(s.weight);

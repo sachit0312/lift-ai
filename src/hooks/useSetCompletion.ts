@@ -1,33 +1,15 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { LayoutAnimation, Vibration } from 'react-native';
 import * as Sentry from '@sentry/react-native';
-import type { ExerciseBlock } from '../types/workout';
-import type { UpcomingWorkoutExercise, UpcomingWorkoutSet, Exercise } from '../types/database';
+import type { ExerciseBlock, LocalSet } from '../types/workout';
 import { updateWorkoutSet, stampExerciseOrder } from '../services/database';
 import { calculateE1RM, getPRGatingMargin } from '../utils/oneRepMax';
 import { recomputeSessionBestE1RM } from '../utils/bestE1RM';
+import { getSetPrediction } from '../utils/setPrediction';
 import type { Workout } from '../types/database';
+import { moveExercise, setOrderEntries } from '../utils/workoutOrder';
 
 // ─── Pure helpers ───
-
-/**
- * Apply an auto-reorder splice to a blocks array.
- * Returns a new array with the exercise at `exerciseId` moved to `insertIdx`
- * if it is currently beyond that index; otherwise returns the original array.
- */
-function applyReorderSplice(
-  blocks: ExerciseBlock[],
-  exerciseId: string,
-  insertIdx: number,
-): ExerciseBlock[] {
-  const next = [...blocks];
-  const currentIdx = next.findIndex(b => b.exercise.id === exerciseId);
-  if (currentIdx > insertIdx) {
-    const [moved] = next.splice(currentIdx, 1);
-    next.splice(insertIdx, 0, moved);
-  }
-  return next;
-}
 
 /**
  * Return where an exercise should move when its first set is completed.
@@ -44,27 +26,29 @@ function getReorderInsertIndex(
   const block = blocks[currentIdx];
   if (block.sets.some(s => s.is_completed)) return null;
 
-  let completedPrefixCount = 0;
-  for (const candidate of blocks) {
-    if (candidate.sets.every(s => s.is_completed)) completedPrefixCount++;
-    else break;
+  // Preserve the order in which exercises were started, even if the lifter
+  // left a checkbox empty before moving to the next station.
+  for (let i = currentIdx - 1; i >= 0; i--) {
+    if (blocks[i].sets.some(s => s.is_completed || s.weight !== '' || s.reps !== '' || s.rpe !== '')) {
+      return i + 1 < currentIdx ? i + 1 : null;
+    }
   }
-
-  return currentIdx > completedPrefixCount ? completedPrefixCount : null;
+  return currentIdx > 0 ? 0 : null;
 }
 
 // ─── Types ───
 
 export interface UseSetCompletionOptions {
+  saveSet?: typeof updateWorkoutSet;
   blocksRef: React.MutableRefObject<ExerciseBlock[]>;
   setExerciseBlocks: React.Dispatch<React.SetStateAction<ExerciseBlock[]>>;
-  upcomingTargetsRef: React.MutableRefObject<(UpcomingWorkoutExercise & { exercise: Exercise; sets: UpcomingWorkoutSet[] })[] | null>;
   prSetIdsRef: React.MutableRefObject<Set<string>>;
   originalBestE1RMRef: React.MutableRefObject<Map<string, number | undefined>>;
   currentBestE1RMRef: React.MutableRefObject<Map<string, number | undefined>>;
   lastActiveBlockRef: React.MutableRefObject<number>;
   workoutRef: React.MutableRefObject<Workout | null>;
   startRestTimer: (seconds: number, exerciseName: string, exerciseId: string) => number;
+  hasActiveRest?: () => boolean;
   syncWidgetState: (blocks?: ExerciseBlock[], isResting?: boolean, restEnd?: number, restingExerciseId?: string, restTotalSeconds?: number) => void;
   onConfetti: () => void;
 }
@@ -79,15 +63,16 @@ export interface UseSetCompletionReturn {
 
 export function useSetCompletion(options: UseSetCompletionOptions): UseSetCompletionReturn {
   const {
+    saveSet = updateWorkoutSet,
     blocksRef,
     setExerciseBlocks,
-    upcomingTargetsRef,
     prSetIdsRef,
     originalBestE1RMRef,
     currentBestE1RMRef,
     lastActiveBlockRef,
     workoutRef,
     startRestTimer,
+    hasActiveRest,
     syncWidgetState,
     onConfetti,
   } = options;
@@ -96,13 +81,9 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
   const [reorderToast, setReorderToast] = useState<string | null>(null);
   const reorderToastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const validationTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  // FIX-3: Guard against double-tap.
-  // Maps set ID → the is_completed value we're in the middle of toggling TO.
-  // Two rapid taps both read is_completed=false from blocksRef (which lags by one
-  // render). Without a guard, both would dispatch setExerciseBlocks and call
-  // startRestTimer. We bail if a second tap would toggle toward the same target
-  // value as an already-pending toggle.
-  const pendingCompletionRef = useRef<Map<string, boolean>>(new Map());
+  // Two event handlers can see the same immutable rendered row before React commits.
+  const pendingCompletionRef = useRef(new WeakSet<LocalSet>());
+  const pendingBlocks = useRef<{ rendered: ExerciseBlock[]; next: ExerciseBlock[] } | null>(null);
 
   useEffect(() => () => {
     validationTimers.current.forEach(timer => clearTimeout(timer));
@@ -115,26 +96,11 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
     let set = block?.sets[setIdx];
     if (!set || !block) return;
 
-    const wouldToggleTo = !set.is_completed;
-
-    // Double-tap guard: prevent two rapid taps from both dispatching state updates.
-    //
-    // We store the toggled-to value in a Map keyed by set ID. On the next call
-    // for the same set, we check whether blocksRef already reflects the expected
-    // completed state (meaning the first dispatch has re-rendered). If it does,
-    // the guard is stale and we clear it. If it doesn't match yet AND we already
-    // have a pending toggle to the same value, bail out.
-    const pendingValue = pendingCompletionRef.current.get(set.id);
-    if (pendingValue !== undefined) {
-      // If blocksRef has caught up (set is now in the toggled state), clear guard
-      if (set.is_completed === pendingValue) {
-        pendingCompletionRef.current.delete(set.id);
-      } else if (pendingValue === wouldToggleTo) {
-        // Still pending same toggle — bail (double-tap)
-        return;
-      }
-    }
-    pendingCompletionRef.current.set(set.id, wouldToggleTo);
+    const renderedSet = set;
+    if (pendingCompletionRef.current.has(renderedSet)) return;
+    pendingCompletionRef.current.add(renderedSet);
+    const latestBlocks = pendingBlocks.current?.rendered === blocksRef.current
+      ? pendingBlocks.current.next : blocksRef.current;
 
     // Capture timer data NOW, before state update (avoid stale closure)
     const { restEnabled, restSeconds: blockRestSeconds, exercise } = block;
@@ -146,29 +112,35 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
       let repsFilled = set.reps;
       let rpeFilled = set.rpe;
 
-      const target = upcomingTargetsRef.current
-        ?.find(e => e.exercise_id === block.exercise.id)
-        ?.sets?.find(s => s.set_number === set.set_number);
+      const prediction = getSetPrediction(block, setIdx);
 
-      if (!weightFilled.trim()) {
-        if (target?.target_weight != null) weightFilled = String(target.target_weight);
-        else if (set.previous?.weight != null) weightFilled = String(set.previous.weight);
+      if (!weightFilled.trim() && prediction.weight != null) {
+        weightFilled = String(prediction.weight);
       }
-      if (!repsFilled.trim()) {
-        if (target?.target_reps != null) repsFilled = String(target.target_reps);
-        else if (set.previous?.reps != null) repsFilled = String(set.previous.reps);
+      if (!repsFilled.trim() && prediction.reps != null) {
+        repsFilled = String(prediction.reps);
       }
-      if (!rpeFilled.trim() && set.tag !== 'warmup' && set.tag !== 'failure') {
-        if (target?.target_rpe != null) rpeFilled = String(target.target_rpe);
+      if (!rpeFilled.trim() && prediction.rpe != null && set.tag !== 'warmup' && set.tag !== 'failure') {
+        rpeFilled = String(prediction.rpe);
       }
 
+      if (Number(rpeFilled) === 10 && (set.tag === 'working' || set.tag === 'drop')) {
+        set = { ...set, rpePreviousTag: set.tag, tag: 'failure' };
+      }
       if (weightFilled !== set.weight || repsFilled !== set.reps || rpeFilled !== set.rpe) {
         set = { ...set, weight: weightFilled, reps: repsFilled, rpe: rpeFilled };
       }
     }
 
     // Validate when marking complete (not when unchecking)
-    if (!set.is_completed && (!set.weight.trim() || !set.reps.trim())) {
+    const weight = Number(set.weight);
+    const reps = Number(set.reps);
+    const rpe = Number(set.rpe);
+    if (!set.is_completed && (
+      !set.weight.trim() || !Number.isFinite(weight) || weight < 0 ||
+      !Number.isSafeInteger(reps) || reps <= 0 ||
+      (set.rpe.trim() !== '' && (!Number.isFinite(rpe) || rpe < 1 || rpe > 10))
+    )) {
       const errorKey = `${blockIdx}-${setIdx}`;
       setValidationErrors(prev => ({ ...prev, [errorKey]: true }));
       // Clear error after 2 seconds
@@ -183,7 +155,7 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
       }, 2000);
       validationTimers.current.set(errorKey, validationTimer);
       // Release the double-tap guard so the user can re-try after fixing inputs
-      pendingCompletionRef.current.delete(set.id);
+      pendingCompletionRef.current.delete(renderedSet);
       return;
 
     }
@@ -192,7 +164,7 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
 
     // Pre-compute reorder decision using blocksRef (safe: hasn't re-rendered yet)
     const reorderInsertIdx = newCompleted
-      ? getReorderInsertIndex(blocksRef.current, block.exercise.id)
+      ? getReorderInsertIndex(latestBlocks, block.exercise.id)
       : null;
     const shouldReorder = reorderInsertIdx !== null;
 
@@ -200,7 +172,7 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
     // Read bestE1RM from ref (always in sync) rather than blocksRef (may lag behind render)
     let isPR = false;
     let newBestE1RM: number | undefined;
-    if (newCompleted) {
+    if (newCompleted && set.tag !== 'warmup') {
       const w = Number(set.weight), r = Number(set.reps);
       const rpe = set.tag === 'failure' ? 10 : (set.rpe ? Number(set.rpe) : null);
       if (w > 0 && r > 0) {
@@ -254,13 +226,15 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
         weight: set.weight,
         reps: set.reps,
         rpe: set.rpe,
+        tag: set.tag,
+        rpePreviousTag: set.rpePreviousTag,
         is_completed: newCompleted,
       };
       next[currentBlockIdx] = updatedBlock;
 
       // 2. Apply reorder (if needed) — use shared helper to avoid duplication
       const reordered = currentReorderInsertIdx !== null
-        ? applyReorderSplice(next, block.exercise.id, currentReorderInsertIdx)
+        ? moveExercise(next, block.exercise.id, currentReorderInsertIdx)
         : next;
 
       // 3. Apply PR bestE1RM update (if needed)
@@ -289,7 +263,8 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
     // the widget show the correct "next incomplete set" — passing nothing made buildWidgetState
     // read the stale list and report the set the user had just checked off, leaving the lock
     // screen counter one behind for the entire workout.
-    const nextBlocks = applyUpdate(blocksRef.current);
+    const nextBlocks = applyUpdate(latestBlocks);
+    pendingBlocks.current = { rendered: blocksRef.current, next: nextBlocks };
     setExerciseBlocks(applyUpdate);
     // NOTE: blocksRef is deliberately NOT advanced here. The double-tap guard above detects a
     // stale second tap precisely by blocksRef still lagging; advancing it makes the guard
@@ -305,10 +280,6 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
       }
     }
 
-    // Note: pendingCompletionRef entry is intentionally NOT deleted here.
-    // It will be cleared on the next handleToggleComplete call for this set,
-    // once blocksRef.current reflects the updated is_completed state (post re-render).
-
     // Persist auto-reorder to DB so reload preserves the new sequence.
     // Without this, exercise_order rows would still reflect the original
     // insert-time plan order, and loadActiveWorkout would revert visually
@@ -318,20 +289,12 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
     // to derive the correct post-reorder layout.
     if (shouldReorder && workoutRef.current) {
       const workoutId = workoutRef.current.id;
-      // blocksRef.current is the PRE-UPDATE list (ref-sync hasn't fired yet).
-      // Use the same applyReorderSplice helper to derive the post-reorder layout.
-      const reordered = applyReorderSplice(blocksRef.current, block.exercise.id, reorderInsertIdx);
-      const entries: Array<{ id: string; order: number }> = [];
-      reordered.forEach((b, idx) => {
-        for (const s of b.sets) {
-          entries.push({ id: s.id, order: idx + 1 });
-        }
-      });
-      stampExerciseOrder(workoutId, entries).catch(e => Sentry.captureException(e));
+      stampExerciseOrder(workoutId, setOrderEntries(nextBlocks)).catch(e => Sentry.captureException(e));
     }
 
     // DB write (fire-and-forget)
-    updateWorkoutSet(set.id, {
+    saveSet(set.id, {
+      ...(set.tag !== renderedSet.tag ? { tag: set.tag, rpe_previous_tag: set.rpePreviousTag } : {}),
       is_completed: newCompleted,
       weight: set.weight === '' ? null : Number(set.weight),
       reps: set.reps === '' ? null : Number(set.reps),
@@ -365,6 +328,11 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
       // Rest timer or widget sync. Pass the post-update blocks explicitly — the default
       // (blocksRef.current) is still the pre-update list inside this handler.
       if (restEnabled) {
+        if (hasActiveRest?.()) {
+          // A set entered late must not silently replace a rest already running for another lift.
+          syncWidgetState(nextBlocks);
+          return;
+        }
         const restEndTime = startRestTimer(blockRestSeconds, exerciseName, block.exercise.id);
         // startRestTimer reaches the widget through useRestTimer's onRestUpdate callback,
         // which reads the (still stale) blocksRef. Re-sync with the post-update blocks now
@@ -389,7 +357,7 @@ export function useSetCompletion(options: UseSetCompletionOptions): UseSetComple
       }
       syncWidgetState(nextBlocks);
     }
-  }, [blocksRef, setExerciseBlocks, upcomingTargetsRef, prSetIdsRef, originalBestE1RMRef, currentBestE1RMRef, lastActiveBlockRef, workoutRef, startRestTimer, syncWidgetState, onConfetti]);
+  }, [blocksRef, setExerciseBlocks, prSetIdsRef, originalBestE1RMRef, currentBestE1RMRef, lastActiveBlockRef, workoutRef, startRestTimer, hasActiveRest, syncWidgetState, onConfetti, saveSet]);
 
   return {
     validationErrors,

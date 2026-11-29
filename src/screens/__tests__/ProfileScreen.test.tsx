@@ -21,7 +21,7 @@ jest.mock('../../services/supabase', () => ({
 }));
 
 jest.mock('../../services/database', () => ({
-  getWorkoutHistory: jest.fn().mockResolvedValue([]),
+  getFinishedWorkoutDates: jest.fn().mockResolvedValue([]),
   getPRsThisWeek: jest.fn().mockResolvedValue(0),
 }));
 

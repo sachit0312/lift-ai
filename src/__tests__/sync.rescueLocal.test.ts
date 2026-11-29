@@ -1,6 +1,6 @@
 // --- Mocks (must be before imports) ---
 
-const mockUpsert = jest.fn().mockResolvedValue({ error: null });
+const mockUpsert = jest.fn().mockReturnValue({ abortSignal: async () => ({ error: null }) });
 const mockFrom = jest.fn((_table: string) => ({
   upsert: mockUpsert,
 }));
@@ -37,7 +37,7 @@ describe('syncToSupabase — rescue local rows', () => {
     __mockDb.getAllAsync.mockImplementation(async (sql: string) => {
       if (sql.includes('FROM exercises')) return [];
       if (sql.includes('FROM user_exercise_notes')) {
-        return [{ exercise_id: 'e1', form_notes: null, machine_notes: 'pin 4' }];
+        return [{ exercise_id: 'e1', form_notes: null, machine_notes: 'pin 4', needs_sync_seed: 1 }];
       }
       if (sql.includes('FROM templates')) return [];
       if (sql.includes('FROM template_exercises')) return [];
@@ -108,14 +108,22 @@ describe('syncToSupabase — rescue local rows', () => {
         exercise_id TEXT NOT NULL,
         form_notes TEXT,
         machine_notes TEXT,
+        form_notes_revision TEXT,
+        machine_notes_revision TEXT,
+        needs_sync_seed INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY (user_id, exercise_id)
       )
     `);
     // Real-user row holds machine notes only; the 'local' row holds form notes only.
-    real.exec(`INSERT INTO user_exercise_notes VALUES ('real-user','e1',NULL,'seat 4, pin 6')`);
-    real.exec(`INSERT INTO user_exercise_notes VALUES ('local','e1','brace core',NULL)`);
+    real.exec(`INSERT INTO user_exercise_notes VALUES ('real-user','e1',NULL,'seat 4, pin 6',NULL,NULL,1)`);
+    real.exec(`INSERT INTO user_exercise_notes VALUES ('local','e1','brace core',NULL,NULL,NULL,1)`);
     // A local-only row with no real-user counterpart must also survive the migration.
-    real.exec(`INSERT INTO user_exercise_notes VALUES ('local','e2','high bar',NULL)`);
+    real.exec(`INSERT INTO user_exercise_notes VALUES ('local','e2','high bar',NULL,NULL,NULL,1)`);
+    real.exec(`INSERT INTO user_exercise_notes VALUES ('real-user','e3','owner edit','seat 9','form-rev',NULL,0)`);
+    real.exec(`INSERT INTO user_exercise_notes VALUES ('local','e3','local edit',NULL,'local-rev','clear-rev',0)`);
+
+    real.exec("ALTER TABLE user_exercise_notes ADD COLUMN default_rest_seconds INTEGER");
+    real.exec("UPDATE user_exercise_notes SET default_rest_seconds = 150 WHERE exercise_id = 'e2'");
 
     for (const [sql, args] of sqlCalls) {
       if (sql.includes('user_exercise_notes') && (sql.includes('INSERT INTO') || sql.includes('DELETE FROM'))) {
@@ -127,10 +135,15 @@ describe('syncToSupabase — rescue local rows', () => {
       .prepare('SELECT user_id, exercise_id, form_notes, machine_notes FROM user_exercise_notes ORDER BY exercise_id')
       .all();
 
+    expect(real.prepare("SELECT default_rest_seconds FROM user_exercise_notes WHERE exercise_id='e2'").get())
+      .toEqual({ default_rest_seconds: 150 });
     expect(rows).toEqual([
       { user_id: 'real-user', exercise_id: 'e1', form_notes: 'brace core', machine_notes: 'seat 4, pin 6' },
       { user_id: 'real-user', exercise_id: 'e2', form_notes: 'high bar', machine_notes: null },
+      { user_id: 'real-user', exercise_id: 'e3', form_notes: 'owner edit', machine_notes: null },
     ]);
+    expect(real.prepare("SELECT form_notes_revision, machine_notes_revision FROM user_exercise_notes WHERE exercise_id = 'e3'").get())
+      .toEqual({ form_notes_revision: 'form-rev', machine_notes_revision: 'clear-rev' });
   });
 
   it('does nothing when no session', async () => {

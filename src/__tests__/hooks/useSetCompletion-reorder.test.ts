@@ -32,12 +32,13 @@ function makeSet(overrides: Partial<LocalSet> = {}): LocalSet {
     id: `set-${Math.random().toString(36).slice(2)}`,
     exercise_id: 'ex-1',
     set_number: 1,
-    weight: '100',
-    reps: '10',
+    weight: '',
+    reps: '',
+    target_weight: 100,
+    target_reps: 10,
     rpe: '',
     tag: 'working',
     is_completed: false,
-    previous: null,
     ...overrides,
   };
 }
@@ -71,7 +72,6 @@ function makeWorkout(id: string): Workout {
 function makeOptions(blocks: ExerciseBlock[], workoutId: string) {
   const blocksRef = { current: blocks };
   const setExerciseBlocks = jest.fn();
-  const upcomingTargetsRef = { current: null };
   const prSetIdsRef = { current: new Set<string>() };
   const originalBestE1RMRef = { current: new Map<string, number | undefined>() };
   const currentBestE1RMRef = { current: new Map<string, number | undefined>() };
@@ -84,7 +84,6 @@ function makeOptions(blocks: ExerciseBlock[], workoutId: string) {
   return {
     blocksRef,
     setExerciseBlocks,
-    upcomingTargetsRef,
     prSetIdsRef,
     originalBestE1RMRef,
     currentBestE1RMRef,
@@ -138,6 +137,18 @@ describe('useSetCompletion — auto-reorder DB persistence (Task 7)', () => {
       ])
     );
     expect(calledEntries).toHaveLength(3);
+  });
+
+  it('persists both completions when two exercises start before React renders', () => {
+    const blocks = ['A', 'B', 'C', 'D'].map(id => makeBlock(id, [makeSet({ id, exercise_id: id })]));
+    const options = makeOptions(blocks, 'batch');
+    const { result } = renderHook(() => useSetCompletion(options));
+    act(() => {
+      result.current.handleToggleComplete(2, 0);
+      result.current.handleToggleComplete(3, 0);
+    });
+    expect(mockStampExerciseOrder).toHaveBeenLastCalledWith('batch',
+      ['C', 'D', 'A', 'B'].map((id, i) => ({ id, order: i + 1 })));
   });
 
   it('does not call stampExerciseOrder when the exercise is already at the top position', () => {

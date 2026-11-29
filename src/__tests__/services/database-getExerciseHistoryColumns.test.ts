@@ -56,6 +56,36 @@ describe('Batch 5 Task 2: getExerciseHistory surfaces all columns', () => {
     expect(set.target_rpe).toBe(8);
   });
 
+  it('selects loaded working sessions before limiting when requested by the chart', async () => {
+    getAllAsync.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+
+    await getExerciseHistory('ex1', 20, { requireLoadedWorkingSet: true });
+    expect(getAllAsync).toHaveBeenLastCalledWith(
+      expect.stringMatching(/ws\.tag IN \('working', 'failure'\) AND ws\.weight > 0 AND ws\.reps > 0[\s\S]+ORDER BY julianday\(w\.started_at\) DESC[\s\S]+LIMIT \?/),
+      'ex1',
+      20,
+    );
+
+    await getExerciseHistory('ex1', 1);
+    expect(getAllAsync).toHaveBeenLastCalledWith(
+      expect.not.stringContaining("ws.tag IN ('working', 'failure')"),
+      'ex1',
+      1,
+    );
+  });
+
+  it('filters the chart window and rep range before selecting five sessions', async () => {
+    getAllAsync.mockResolvedValueOnce([]);
+    await getExerciseHistory('ex1', 5, {
+      requireLoadedWorkingSet: true, maxReps: 10,
+      since: '2026-01-01T00:00:00Z', until: '2026-01-31T00:00:00Z',
+    });
+    expect(getAllAsync).toHaveBeenCalledWith(
+      expect.stringMatching(/ws\.reps <= \?[\s\S]+julianday\(w\.started_at\) >= julianday\(\?\)[\s\S]+julianday\(w\.started_at\) <= julianday\(\?\)[\s\S]+LIMIT \?/),
+      'ex1', 10, '2026-01-01T00:00:00Z', '2026-01-31T00:00:00Z', 5,
+    );
+  });
+
   it('grep invariant: getExerciseHistory SELECT includes the five columns', () => {
     const fs = require('fs');
     const path = require('path');

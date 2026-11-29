@@ -1,11 +1,12 @@
 import React, { useState, useCallback, useMemo, useRef } from 'react';
 import {
-  View, Text, TouchableOpacity, Alert, StyleSheet, Platform,
-  Modal, TextInput, KeyboardAvoidingView, ActivityIndicator,
+  View, Text, TouchableOpacity, Alert, StyleSheet,
+  Modal, TextInput, KeyboardAvoidingView, ActivityIndicator, Pressable,
 } from 'react-native';
 import DraggableFlatList, { ScaleDecorator, RenderItemParams } from 'react-native-draggable-flatlist';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useNavigation, useRoute } from '@react-navigation/native';
+import type { NavigationProp } from '@react-navigation/native';
 import type { NativeStackNavigationProp, NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { TemplatesStackParamList } from '../navigation/TabNavigator';
 import { colors, spacing, fontSize, fontWeight, borderRadius, layout, modalStyles } from '../theme';
@@ -17,7 +18,7 @@ import {
   updateTemplateExerciseOrder,
   updateTemplate,
 } from '../services/database';
-import { deleteTemplateExerciseFromSupabase, fireAndForgetSync, pushTemplateOrderToSupabase } from '../services/sync';
+import { syncTemplateExerciseChanges, fireAndForgetSync, pushTemplateOrderToSupabase } from '../services/sync';
 import type { TemplateExercise } from '../types/database';
 import * as Sentry from '@sentry/react-native';
 
@@ -39,6 +40,7 @@ const formatRestTime = (seconds: number): string => {
 
 type RouteProp = NativeStackScreenProps<TemplatesStackParamList, 'TemplateDetail'>['route'];
 type Nav = NativeStackNavigationProp<TemplatesStackParamList, 'TemplateDetail'>;
+type RootTabNav = NavigationProp<{ Workout: { startTemplate: { id: string; requestId: string } } }>;
 
 export default function TemplateDetailScreen() {
   const route = useRoute<RouteProp>();
@@ -57,16 +59,21 @@ export default function TemplateDetailScreen() {
   const stepperInFlightRef = useRef<Set<string>>(new Set());
   const [templateName, setTemplateName] = useState(route.params.templateName);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const hasLoadedOnce = useRef(false);
+  const startRequestRef = useRef(0);
 
   // Modal state for rename
   const [showRenameModal, setShowRenameModal] = useState(false);
   const [renameValue, setRenameValue] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const renameInFlightRef = useRef(false);
 
   const loadExercises = useCallback(() => {
     if (!hasLoadedOnce.current) setLoading(true);
+    setLoadError(false);
     getTemplateExercises(templateId).then(setExercises)
-      .catch((e: unknown) => { if (__DEV__) console.error('Failed to load exercises', e); Sentry.captureException(e); })
+      .catch((e: unknown) => { if (__DEV__) console.error('Failed to load exercises', e); Sentry.captureException(e); setLoadError(true); })
       .finally(() => { setLoading(false); hasLoadedOnce.current = true; });
   }, [templateId]);
 
@@ -77,33 +84,43 @@ export default function TemplateDetailScreen() {
   );
 
   function performRename(name: string) {
+    if (renameInFlightRef.current) return;
+    renameInFlightRef.current = true;
+    setRenaming(true);
     updateTemplate(templateId, name).then(() => {
       setTemplateName(name);
       navigation.setOptions({ title: name });
+      fireAndForgetSync();
+      setShowRenameModal(false);
     }).catch((e) => {
       if (__DEV__) console.error('Failed to rename template', e);
       Sentry.captureException(e);
-      Alert.alert('Error', 'Failed to rename template. Please try again.');
-    });
+      Alert.alert('Couldn’t rename routine', 'Your previous name is still saved. Try again.');
+    }).finally(() => { renameInFlightRef.current = false; setRenaming(false); });
   }
 
   const handleEditName = () => {
-    if (Platform.OS === 'ios') {
-      Alert.prompt('Rename Template', 'Enter new name', (name) => {
-        if (name && name.trim()) performRename(name.trim());
-      }, 'plain-text', templateName);
-    } else {
-      setRenameValue(templateName);
-      setShowRenameModal(true);
-    }
+    setRenameValue(templateName);
+    setShowRenameModal(true);
   };
 
   const handleRenameConfirm = () => {
     const name = renameValue.trim();
     if (name) {
-      setShowRenameModal(false);
       performRename(name);
     }
+  };
+
+  const handleStartRoutine = () => {
+    if (exercises.length === 0 || loadError) return;
+    if (stepperInFlightRef.current.size > 0) {
+      Alert.alert('Saving routine', 'Try Start again in a moment.');
+      return;
+    }
+    startRequestRef.current += 1;
+    navigation.getParent<RootTabNav>()?.navigate('Workout', {
+      startTemplate: { id: templateId, requestId: `${templateId}-${Date.now()}-${startRequestRef.current}` },
+    });
   };
 
   const makeStepperHandler = useCallback(
@@ -145,7 +162,7 @@ export default function TemplateDetailScreen() {
   const handleDecreaseRest = useMemo(() => makeStepperHandler('rest_seconds', i => i.rest_seconds, v => Math.max(15, v - 15)), [makeStepperHandler]);
 
   const handleRemove = useCallback((item: TemplateExercise) => {
-    Alert.alert('Remove Exercise', `Remove "${item.exercise?.name}" from template?`, [
+    Alert.alert('Remove Exercise', `Remove "${item.exercise?.name}" from this routine?`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Remove',
@@ -153,8 +170,7 @@ export default function TemplateDetailScreen() {
         onPress: () => {
           removeExerciseFromTemplate(item.id)
             .then(() => {
-              deleteTemplateExerciseFromSupabase(item.id); // fire-and-forget
-              pushTemplateOrderToSupabase(templateId); // push compacted sort_order
+              syncTemplateExerciseChanges().catch(e => Sentry.captureException(e));
               return loadExercises();
             })
             .catch((e) => {
@@ -175,7 +191,7 @@ export default function TemplateDetailScreen() {
     setExercises(data);
     const orderedIds = data.map((e) => e.id);
     updateTemplateExerciseOrder(templateId, orderedIds)
-      .then(() => { fireAndForgetSync(); pushTemplateOrderToSupabase(templateId); })
+      .then(() => { fireAndForgetSync(); return pushTemplateOrderToSupabase(templateId); })
       .catch((e) => {
         if (__DEV__) console.error('Failed to update exercise order', e);
         Sentry.captureException(e);
@@ -200,11 +216,13 @@ export default function TemplateDetailScreen() {
               delayLongPress={150}
               style={styles.dragHandle}
               testID={`drag-handle-${index}`}
+              accessibilityRole="button"
+              accessibilityLabel={`Reorder ${item.exercise?.name ?? 'exercise'}`}
             >
               <Ionicons name="reorder-three" size={22} color={colors.textMuted} />
             </TouchableOpacity>
             <Text style={styles.exerciseName}>{item.exercise?.name ?? 'Unknown'}</Text>
-            <TouchableOpacity testID={`remove-btn-${index}`} style={styles.removeBtn} onPress={() => handleRemove(item)}>
+            <TouchableOpacity testID={`remove-btn-${index}`} style={styles.removeBtn} onPress={() => handleRemove(item)} accessibilityRole="button" accessibilityLabel={`Remove ${item.exercise?.name ?? 'exercise'} from routine`}>
               <Ionicons name="close" size={20} color={colors.textMuted} />
             </TouchableOpacity>
           </View>
@@ -222,6 +240,8 @@ export default function TemplateDetailScreen() {
               <View style={styles.stepperBtnRow}>
                 <TouchableOpacity
                   testID={`warmup-decrease-${index}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Decrease warmup sets for ${item.exercise?.name ?? 'exercise'}`}
                   style={styles.stepperBtn}
                   onPress={() => handleDecreaseWarmupSets(item)}
                   activeOpacity={0.7}
@@ -231,6 +251,8 @@ export default function TemplateDetailScreen() {
                 </TouchableOpacity>
                 <TouchableOpacity
                   testID={`warmup-increase-${index}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Increase warmup sets for ${item.exercise?.name ?? 'exercise'}`}
                   style={styles.stepperBtn}
                   onPress={() => handleIncreaseWarmupSets(item)}
                   activeOpacity={0.7}
@@ -247,6 +269,8 @@ export default function TemplateDetailScreen() {
               <View style={styles.stepperBtnRow}>
                 <TouchableOpacity
                   testID={`sets-decrease-${index}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Decrease working sets for ${item.exercise?.name ?? 'exercise'}`}
                   style={styles.stepperBtn}
                   onPress={() => handleDecreaseSets(item)}
                   activeOpacity={0.7}
@@ -256,6 +280,8 @@ export default function TemplateDetailScreen() {
                 </TouchableOpacity>
                 <TouchableOpacity
                   testID={`sets-increase-${index}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Increase working sets for ${item.exercise?.name ?? 'exercise'}`}
                   style={styles.stepperBtn}
                   onPress={() => handleIncreaseSets(item)}
                   activeOpacity={0.7}
@@ -272,6 +298,8 @@ export default function TemplateDetailScreen() {
               <View style={styles.stepperBtnRow}>
                 <TouchableOpacity
                   testID={`rest-decrease-${index}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Decrease rest for ${item.exercise?.name ?? 'exercise'}`}
                   style={styles.stepperBtn}
                   onPress={() => handleDecreaseRest(item)}
                   activeOpacity={0.7}
@@ -281,6 +309,8 @@ export default function TemplateDetailScreen() {
                 </TouchableOpacity>
                 <TouchableOpacity
                   testID={`rest-increase-${index}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Increase rest for ${item.exercise?.name ?? 'exercise'}`}
                   style={styles.stepperBtn}
                   onPress={() => handleIncreaseRest(item)}
                   activeOpacity={0.7}
@@ -306,12 +336,15 @@ export default function TemplateDetailScreen() {
 
   return (
     <View style={styles.container}>
-      <TouchableOpacity style={styles.nameRow} onPress={handleEditName} activeOpacity={0.7}>
-        <View style={styles.nameRowInner}>
-          <Text style={styles.nameValue}>{templateName}</Text>
-          <Ionicons name="pencil-outline" size={16} color={colors.textMuted} />
-        </View>
-      </TouchableOpacity>
+      <View style={styles.nameRow}>
+        <Text accessibilityRole="header" style={styles.nameValue}>{templateName}</Text>
+        <TouchableOpacity style={styles.renameButton} onPress={handleEditName} accessibilityRole="button" accessibilityLabel="Rename routine" testID="rename-routine-btn">
+          <Ionicons name="pencil-outline" size={16} color={colors.primary} />
+          <Text style={styles.renameText}>Rename</Text>
+        </TouchableOpacity>
+        <Text style={styles.description}>{loadError ? 'Couldn’t load exercises.' : `${exercises.length} ${exercises.length === 1 ? 'exercise' : 'exercises'}`}</Text>
+        {loadError ? <TouchableOpacity style={styles.retryButton} onPress={loadExercises} accessibilityRole="button" testID="retry-routine-btn"><Text style={styles.retryText}>Retry</Text></TouchableOpacity> : null}
+      </View>
 
       <DraggableFlatList
         data={exercises}
@@ -322,48 +355,68 @@ export default function TemplateDetailScreen() {
         contentContainerStyle={exercises.length === 0 ? styles.emptyContainer : styles.list}
         ListEmptyComponent={
           <View style={styles.emptyState}>
-            <Ionicons name="barbell-outline" size={48} color={colors.textMuted} />
-            <Text style={styles.empty}>No exercises yet</Text>
-            <Text style={styles.emptySub}>Add exercises to build your template.</Text>
+            <Text style={styles.empty}>{loadError ? 'Couldn’t load routine' : 'No exercises yet'}</Text>
+            <Text style={styles.emptySub}>{loadError ? 'Try again to see your saved exercise order and settings.' : 'Add an exercise to build this routine.'}</Text>
           </View>
         }
       />
 
-      <TouchableOpacity
-        style={styles.addBtn}
-        onPress={() => navigation.navigate('ExercisePicker', { templateId })}
-        activeOpacity={0.8}
-        testID="template-add-exercise-btn"
-      >
-        <Ionicons name="add-circle-outline" size={20} color={colors.primary} style={{ marginRight: spacing.sm }} />
-        <Text style={styles.addBtnText}>Add Exercise</Text>
-      </TouchableOpacity>
+      <View style={styles.actions}>
+        <TouchableOpacity
+          style={styles.addBtn}
+          onPress={() => navigation.navigate('ExercisePicker', { templateId })}
+          activeOpacity={0.8}
+          accessibilityRole="button"
+          testID="template-add-exercise-btn"
+        >
+          <Ionicons name="add" size={19} color={colors.primary} />
+          <Text style={styles.addBtnText}>Add exercise</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.startBtn, (exercises.length === 0 || loadError) && styles.startBtnDisabled]}
+          onPress={handleStartRoutine}
+          disabled={exercises.length === 0 || loadError}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: exercises.length === 0 || loadError }}
+          testID="start-routine-btn"
+        >
+          <Text style={styles.startBtnText}>Start routine</Text>
+          <Ionicons name="arrow-forward" size={18} color={colors.background} />
+        </TouchableOpacity>
+      </View>
 
       {/* Rename Modal */}
-      <Modal visible={showRenameModal} transparent animationType="fade" onRequestClose={() => setShowRenameModal(false)}>
+      <Modal visible={showRenameModal} transparent animationType="fade" onRequestClose={() => { if (!renaming) setShowRenameModal(false); }}>
         <KeyboardAvoidingView behavior="padding" style={modalStyles.overlay}>
-          <TouchableOpacity style={modalStyles.overlay} activeOpacity={1} onPress={() => setShowRenameModal(false)}>
-            <TouchableOpacity activeOpacity={1} style={modalStyles.card}>
-              <Text style={modalStyles.title}>Rename Template</Text>
-              <TextInput
-                style={modalStyles.input}
-                value={renameValue}
-                onChangeText={setRenameValue}
-                placeholder="Template name"
-                placeholderTextColor={colors.textMuted}
-                autoFocus
-                onSubmitEditing={handleRenameConfirm}
-              />
-              <View style={modalStyles.actions}>
-                <TouchableOpacity onPress={() => setShowRenameModal(false)} style={modalStyles.cancelBtn}>
-                  <Text style={modalStyles.cancelText}>Cancel</Text>
-                </TouchableOpacity>
-                <TouchableOpacity onPress={handleRenameConfirm} style={[modalStyles.confirmBtn, { backgroundColor: colors.primary }]}>
-                  <Text style={modalStyles.confirmText}>Save</Text>
-                </TouchableOpacity>
-              </View>
-            </TouchableOpacity>
-          </TouchableOpacity>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => { if (!renaming) setShowRenameModal(false); }}
+            accessible={false}
+            importantForAccessibility="no"
+            testID="rename-routine-backdrop"
+          />
+          <View style={modalStyles.card}>
+            <Text style={modalStyles.title}>Rename routine</Text>
+            <TextInput
+              style={modalStyles.input}
+              value={renameValue}
+              onChangeText={setRenameValue}
+              placeholder="Routine name"
+              placeholderTextColor={colors.textMuted}
+              accessibilityLabel="Routine name"
+              autoFocus
+              onSubmitEditing={handleRenameConfirm}
+              testID="rename-routine-name-input"
+            />
+            <View style={modalStyles.actions}>
+              <TouchableOpacity onPress={() => setShowRenameModal(false)} disabled={renaming} style={modalStyles.cancelBtn}>
+                <Text style={modalStyles.cancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={handleRenameConfirm} disabled={!renameValue.trim() || renaming} style={[modalStyles.confirmBtn, { backgroundColor: colors.primary, opacity: renameValue.trim() && !renaming ? 1 : 0.5 }]}>
+                <Text style={modalStyles.confirmText}>{renaming ? 'Saving…' : 'Save'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
         </KeyboardAvoidingView>
       </Modal>
 
@@ -377,27 +430,23 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
   },
   nameRow: {
-    backgroundColor: colors.surface,
     borderBottomColor: colors.border,
-    borderBottomWidth: 1,
-    padding: spacing.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: layout.screenPaddingH,
     paddingVertical: spacing.lg,
-  },
-  nameRowInner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
   },
   nameValue: {
     color: colors.text,
-    fontSize: fontSize.xxl,
-    fontWeight: fontWeight.bold,
-    flex: 1,
+    fontSize: fontSize.title,
+    fontWeight: fontWeight.medium,
   },
+  renameButton: { alignSelf: 'flex-start', minHeight: layout.touchMin, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  renameText: { color: colors.primary, fontSize: fontSize.sm, fontWeight: fontWeight.semibold },
+  description: { color: colors.textSecondary, fontSize: fontSize.sm, lineHeight: 19 },
   list: {
     paddingHorizontal: layout.screenPaddingH,
     paddingVertical: spacing.md,
-    paddingBottom: 100,
+    paddingBottom: spacing.lg,
   },
   emptyContainer: {
     flex: 1,
@@ -420,11 +469,12 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginTop: spacing.xs,
   },
+  retryButton: { minHeight: layout.touchMin, justifyContent: 'center', paddingHorizontal: spacing.md, marginTop: spacing.sm },
+  retryText: { color: colors.primary, fontSize: fontSize.md, fontWeight: fontWeight.semibold },
   card: {
-    backgroundColor: colors.surface,
-    borderRadius: borderRadius.lg,
-    marginBottom: layout.cardGap,
-    padding: spacing.lg,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+    paddingVertical: spacing.lg,
   },
   cardDragging: {
     opacity: 0.9,
@@ -460,6 +510,7 @@ const styles = StyleSheet.create({
   },
   controlsRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     marginTop: spacing.md,
     gap: spacing.sm,
     paddingTop: spacing.md,
@@ -467,12 +518,13 @@ const styles = StyleSheet.create({
     borderTopColor: colors.borderSubtle,
   },
   stepperGroup: {
-    flex: 1,
+    minWidth: 96,
+    flexGrow: 1,
     alignItems: 'flex-start',
   },
   stepperLabel: {
     color: colors.textSecondary,
-    fontSize: fontSize.md,
+    fontSize: fontSize.sm,
     fontWeight: fontWeight.semibold,
     marginBottom: spacing.sm,
   },
@@ -481,9 +533,9 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   stepperBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: borderRadius.full,
+    width: layout.touchMin,
+    height: layout.touchMin,
+    borderRadius: borderRadius.md,
     backgroundColor: colors.surfaceLight,
     alignItems: 'center',
     justifyContent: 'center',
@@ -496,22 +548,23 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  actions: { paddingHorizontal: layout.screenPaddingH, paddingTop: spacing.sm, paddingBottom: spacing.lg, gap: spacing.sm, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border },
   addBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    margin: spacing.md,
-    padding: spacing.md,
-    minHeight: layout.buttonHeightSm,
-    borderRadius: borderRadius.lg,
+    gap: spacing.xs,
+    minHeight: layout.touchMin,
+    borderRadius: borderRadius.md,
     borderWidth: 1,
-    borderColor: colors.primaryBorderSubtle,
-    backgroundColor: colors.primaryMuted,
-    marginBottom: spacing.lg,
+    borderColor: colors.border,
   },
   addBtnText: {
     color: colors.primary,
     fontSize: fontSize.md,
     fontWeight: fontWeight.semibold,
   },
+  startBtn: { minHeight: layout.buttonHeight, borderRadius: borderRadius.md, backgroundColor: colors.primary, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.sm },
+  startBtnDisabled: { opacity: 0.5 },
+  startBtnText: { color: colors.background, fontSize: fontSize.md, fontWeight: fontWeight.semibold },
 });

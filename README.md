@@ -8,18 +8,18 @@
 [![Supabase](https://img.shields.io/badge/Supabase-PostgreSQL-3FCF8E?logo=supabase&logoColor=white)](https://supabase.com/)
 [![iOS](https://img.shields.io/badge/iOS-17+-000000?logo=apple&logoColor=white)](https://developer.apple.com/ios/)
 
-A React Native/Expo fitness app that tracks weightlifting workouts with smart features like confidence-aware 1RM estimation, iOS Live Activity widgets, cloud sync via Supabase, and AI coaching through an MCP server integration with Claude.
+A React Native/Expo fitness app that tracks weightlifting workouts with smart features like confidence-aware 1RM estimation, iOS Live Activity widgets, cloud sync via Supabase, and AI coaching through an MCP server for clients such as Codex and Claude.
 
 ---
 
 ## Features
 
-- **Smart Set Tracking** -- Weight, reps, and RPE with auto-fill from previous sessions. Supports working, warmup, failure, and drop sets.
+- **Smart Set Tracking** -- Weight, reps, and RPE with planned targets and matching set types from previous sessions. Supports working, warmup, failure, and drop sets.
 - **1RM Estimation Engine** -- Dual-path system: RPE lookup (Tuchscherer table) or rep-range-weighted ensemble (Epley/Brzycki/Wathen). Confidence tiers (HIGH/MEDIUM/LOW) with 42-day freshness decay.
 - **iOS Live Activity** -- Persistent lock screen widget showing current exercise, set counter, and rest timer with animated countdown.
-- **Template System** -- Create workout templates with drag-to-reorder, configurable warmup/working sets and rest timers. Auto-detects changes and offers to update templates after workouts.
+- **Routines** -- Create reusable workouts with drag-to-reorder, configurable warmup/working sets and rest timers. Auto-detects changes and offers to update templates after workouts.
 - **Cloud Sync** -- Bidirectional SQLite <> Supabase sync. Offline-first: works without internet, syncs when connected.
-- **AI Coach Integration** -- Claude connects via MCP server ([lift-ai-mcp](https://github.com/sachitgoyal/lift-ai-mcp)) to analyze training, create workout plans, and provide coaching tips.
+- **AI Coach Integration** -- A coach connects through the MCP server ([lift-ai-mcp](https://github.com/sachitgoyal/lift-ai-mcp)) to analyze training, create workout plans, and provide coaching tips.
 - **Personal Records** -- Automatic PR detection with confidence-aware tracking. Shows current vs. all-time PRs.
 - **Rest Timer** -- Per-exercise configurable rest timer with haptic feedback, notifications, and Live Activity countdown.
 
@@ -27,14 +27,22 @@ A React Native/Expo fitness app that tracks weightlifting workouts with smart fe
 
 ## Architecture
 
+### Try a sample workout
+
+Choose **Explore sample profile** on the sign-in screen or open **Account** from Train. The sample uses a separate on-device database with 15 workouts, two routines and a plan with warm-ups. In **Progress → Change exercise**, choose Bench Press for a recent weight trend, Pull-up for reps, or Overhead Press for older sets. Start a workout from Train, log sets, move an exercise, and reopen the app to resume.
+
+In **Account**, **Reset sample workouts** restores the examples with fresh dates. **Leave sample profile** returns to your account or the sign-in screen. Sample workouts stay on the device.
+
+### Data flow
+
 ```
 Local-first design
 SQLite (expo-sqlite) <──── bidirectional sync ────> Supabase (PostgreSQL)
 ```
 
-- **Navigation**: 5-tab layout -- Workout / Templates / Exercises / History / Profile
+- **Navigation**: Train, Exercises and Progress. Train also opens saved routines and Account.
 - **Auth**: Supabase Auth (email + Google OAuth)
-- **AI Coaching**: Separate MCP server repo (`lift-ai-mcp`) connects Claude to your training data
+- **AI Coaching**: Separate MCP server repo (`lift-ai-mcp`) connects authorized MCP clients to your training data
 - **Live Activity**: Native iOS module via `shared-user-defaults` for lock screen widgets
 
 ### Project Structure
@@ -97,7 +105,8 @@ npx expo run:ios --device  # Physical device
 
 ```bash
 npm test                   # Unit tests (Jest)
-maestro test maestro/...   # E2E tests (Maestro)
+npm run test:e2e           # Simulator journeys using the local sample profile
+maestro test maestro/workout/missed-set-during-rest.yaml  # Reorder, log a missed set, and resume on the sample simulator
 ```
 
 ---

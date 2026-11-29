@@ -1,37 +1,23 @@
 appId: com.sachitgoyal.liftai
 ---
-# View workout history after completing a workout
-
 - runFlow: ../workout/start-and-finish.yaml
-
-# Dismiss completion screen
 - tapOn:
-    text: "Done"
-
-# Navigate to History tab
-- tapOn:
-    text: "History"
-
-# Verify history screen loads
-- extendedWaitUntil:
-    visible:
-      text: "History"
-    timeout: 3000
-
-# Verify the workout appears (template name won't show since it was empty workout)
+    id: tab-progress
 - assertVisible:
-    text: "Free Workout"
-
-# Tap to expand
+    id: progress-lifts-tab
 - tapOn:
-    text: "Free Workout"
-
-# Verify expanded section shows exercise name
+    id: progress-journal-tab
 - extendedWaitUntil:
-    visible:
-      text: "Bench Press"
-    timeout: 3000
-
-# Verify completed set data is visible
+    visible: Free Workout.*
+    timeout: 10000
+- tapOn:
+    text: Free Workout.*
+    index: 0
+- extendedWaitUntil:
+    visible: Bench Press.*
+    timeout: 10000
+- assertVisible: 'Working, 135 lb, 10 reps, RPE .*'
+- tapOn:
+    id: tab-train
 - assertVisible:
-    text: "135lb"
+    id: open-account

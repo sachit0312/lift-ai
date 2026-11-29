@@ -1,7 +1,50 @@
 import { getItem, removeItem, setItem } from '../../modules/shared-user-defaults';
+import preferences from 'expo-sqlite/kv-store';
+import { Platform } from 'react-native';
 import uuid from '../utils/uuid';
 
 const REST_TIMER_SNAPSHOT_KEY = 'liftai_rest_timer_snapshot';
+const LOCAL_REST_TIMER_KEY = 'liftai_local_rest_timer';
+
+/** App-owned recovery record. The widget may be unavailable or late to write its snapshot. */
+export interface LocalRestTimer {
+  version: 1;
+  workoutId: string;
+  exerciseId: string;
+  exerciseName: string;
+  sessionId: string;
+  endTimeMs: number;
+  updatedAtMs: number;
+}
+
+export function writeLocalRestTimer(timer: LocalRestTimer): void {
+  const value = JSON.stringify(timer);
+  if (Platform.OS === 'web') globalThis.localStorage.setItem(LOCAL_REST_TIMER_KEY, value);
+  else preferences.setItemSync(LOCAL_REST_TIMER_KEY, value);
+}
+
+export function readLocalRestTimer(): LocalRestTimer | null {
+  const raw = Platform.OS === 'web' ? globalThis.localStorage.getItem(LOCAL_REST_TIMER_KEY) : preferences.getItemSync(LOCAL_REST_TIMER_KEY);
+  if (!raw) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== 'object') return null;
+    const timer = value as Record<string, unknown>;
+    return timer.version === 1 && isNonEmptyString(timer.workoutId)
+      && isNonEmptyString(timer.exerciseId) && isNonEmptyString(timer.exerciseName)
+      && isNonEmptyString(timer.sessionId) && typeof timer.endTimeMs === 'number'
+      && Number.isFinite(timer.endTimeMs) && timer.endTimeMs >= 0
+      && typeof timer.updatedAtMs === 'number' && Number.isFinite(timer.updatedAtMs)
+      && timer.updatedAtMs >= 0 ? timer as unknown as LocalRestTimer : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearLocalRestTimer(): void {
+  if (Platform.OS === 'web') globalThis.localStorage.removeItem(LOCAL_REST_TIMER_KEY);
+  else preferences.removeItemSync(LOCAL_REST_TIMER_KEY);
+}
 
 export interface RestTimerSnapshot {
   version: 1;

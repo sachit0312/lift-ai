@@ -3,14 +3,17 @@ import { Alert, LayoutAnimation, Vibration } from 'react-native';
 import * as Sentry from '@sentry/react-native';
 import type { ExerciseBlock, LocalSet } from '../types/workout';
 import type { SetTag } from '../types/database';
-import type { Workout } from '../types/database';
+import type { Workout, WorkoutSet } from '../types/database';
 import {
-  addWorkoutSet,
+  appendSetToBlock,
   updateWorkoutSet,
-  deleteWorkoutSet,
+  deleteSetFromBlock,
+  deleteExerciseBlock,
+  saveWorkoutRest,
 } from '../services/database';
-import { getExerciseHistoryData } from '../utils/exerciseHistory';
 import { recomputeSessionBestE1RM } from '../utils/bestE1RM';
+import { calculateE1RM, getPRGatingMargin } from '../utils/oneRepMax';
+import { useWorkoutSetWrites } from './useWorkoutSetWrites';
 
 // ─── Types ───
 
@@ -27,14 +30,15 @@ export interface UseExerciseBlocksReturn {
   originalBestE1RMRef: React.MutableRefObject<Map<string, number | undefined>>;
   currentBestE1RMRef: React.MutableRefObject<Map<string, number | undefined>>;
   prSetIdsRef: React.MutableRefObject<Set<string>>;
-  flushPendingSetWrites: () => void;
+  flushPendingSetWrites: () => Promise<void>;
+  changingBlocks: React.RefObject<number>;
+  saveSet: typeof updateWorkoutSet;
   clearPendingSetWrites: () => void;
   handleSetChange: (blockIdx: number, setIdx: number, field: 'weight' | 'reps' | 'rpe', value: string) => void;
   handleCycleTag: (blockIdx: number, setIdx: number) => void;
   handleAddSet: (blockIdx: number) => Promise<void>;
   handleDeleteSet: (blockIdx: number, setIdx: number) => Promise<void>;
   handleToggleMachineNotes: (blockIdx: number) => void;
-  handleToggleRestTimer: (blockIdx: number) => void;
   handleAdjustExerciseRest: (blockIdx: number, delta: number) => void;
   handleMachineNotesChange: (blockIdx: number, text: string) => void;
   handleRemoveExercise: (blockIdx: number) => void;
@@ -51,12 +55,12 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
   const currentBestE1RMRef = useRef<Map<string, number | undefined>>(new Map());
   const prSetIdsRef = useRef<Set<string>>(new Set());
 
-  // Debounced DB writes for set input changes (weight/reps/RPE)
-  const pendingSetWritesRef = useRef<Map<string, { timer: ReturnType<typeof setTimeout>; data: Record<string, unknown> }>>(new Map());
+  const { save: saveSet, discard, flush: flushPendingSetWrites, clear: clearPendingSetWrites } = useWorkoutSetWrites();
 
   // Tracks set IDs currently being deleted. Per-set granularity means
   // unrelated deletes (e.g., on different exercises) can proceed in parallel.
   const deletingSetIdsRef = useRef<Set<string>>(new Set());
+  const changingBlocks = useRef(0);
 
   // Keep ref in sync
   blocksRef.current = exerciseBlocks;
@@ -71,13 +75,29 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     });
   }, []);
 
-  const updateBlockSets = useCallback((blockIdx: number, setsUpdater: (sets: LocalSet[]) => LocalSet[]) => {
-    setExerciseBlocks((prev) => {
-      const next = [...prev];
-      next[blockIdx] = { ...next[blockIdx], sets: setsUpdater([...next[blockIdx].sets]) };
-      return next;
-    });
-  }, []);
+  const editSet = useCallback((blockIdx: number, setIdx: number, patch: Partial<LocalSet>) => {
+    const block = blocksRef.current[blockIdx];
+    const row = block.sets[setIdx];
+    const updatedRow = { ...row, ...patch };
+    let bestE1RM = block.bestE1RM;
+    if (row.is_completed) {
+      const original = originalBestE1RMRef.current.get(block.exercise.id);
+      const otherBest = recomputeSessionBestE1RM(block.sets, original, row.id);
+      bestE1RM = recomputeSessionBestE1RM([updatedRow], otherBest);
+      currentBestE1RMRef.current.set(block.exercise.id, bestE1RM);
+      const badges = new Set(prSetIdsRef.current);
+      badges.delete(row.id);
+      if (original != null && otherBest != null && updatedRow.is_completed && updatedRow.tag !== 'warmup') {
+        const rpe = updatedRow.tag === 'failure' ? 10 : Number(updatedRow.rpe) || null;
+        const estimate = calculateE1RM(Number(updatedRow.weight), Number(updatedRow.reps), rpe);
+        if (estimate.value > otherBest * (1 + getPRGatingMargin(estimate.confidence))) badges.add(row.id);
+      }
+      prSetIdsRef.current = badges;
+    }
+    setExerciseBlocks(prev => prev.map(b => b.exercise.id === block.exercise.id
+      ? { ...b, bestE1RM, sets: b.sets.map(s => s.id === row.id ? { ...s, ...patch } : s) }
+      : b));
+  }, [blocksRef]);
 
   /**
    * Same as updateBlockSets but resolves the block by exercise id at dispatch time.
@@ -97,23 +117,6 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     });
   }, []);
 
-  // ─── Debounced DB write helpers ───
-
-  const flushPendingSetWrites = useCallback(() => {
-    for (const [setId, entry] of pendingSetWritesRef.current) {
-      clearTimeout(entry.timer);
-      updateWorkoutSet(setId, entry.data).catch(e => Sentry.captureException(e));
-    }
-    pendingSetWritesRef.current.clear();
-  }, []);
-
-  const clearPendingSetWrites = useCallback(() => {
-    for (const entry of pendingSetWritesRef.current.values()) {
-      clearTimeout(entry.timer);
-    }
-    pendingSetWritesRef.current.clear();
-  }, []);
-
   // ─── Handlers ───
 
   const handleSetChange = useCallback((
@@ -127,34 +130,32 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     const set = block?.sets[setIdx];
     if (!set) return;
 
-    // Guard: RPE is not editable for warmup or failure sets
-    if (field === 'rpe' && (set.tag === 'warmup' || set.tag === 'failure')) return;
+    // Warmups have no RPE. A failure caused by RPE 10 remains editable so the
+    // previous set type can return when the user chooses a lower RPE.
+    if (field === 'rpe' && set.tag === 'warmup') return;
+    if (field === 'reps' ? !/^\d*$/.test(value) : !/^\d*(\.\d*)?$/.test(value)) return;
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) && value !== '.') return;
+    const numVal = value === '' || value === '.' ? null : numeric;
+    const clearsCompletion = set.is_completed && (numVal == null ? field !== 'rpe'
+      : (field === 'reps' && numVal < 1) || (field === 'rpe' && (numVal < 1 || numVal > 10)));
+
+    const rpeTag = field === 'rpe' && numVal === 10 ? 'failure'
+      : field === 'rpe' && set.tag === 'failure' ? (set.rpePreviousTag ?? 'working')
+      : set.tag;
+    const previousTag = field === 'rpe' && numVal === 10
+      ? (set.tag === 'drop' ? 'drop' : set.tag === 'working' ? 'working' : set.rpePreviousTag ?? 'working')
+      : undefined;
+    const tagPatch = field === 'rpe' ? { tag: rpeTag, rpePreviousTag: previousTag } : {};
 
     // Immediate state update for responsive UI
-    updateBlockSets(blockIdx, (sets) => {
-      sets[setIdx] = { ...sets[setIdx], [field]: value };
-      return sets;
-    });
+    editSet(blockIdx, setIdx, { [field]: value, ...tagPatch, ...(clearsCompletion && { is_completed: false }) });
 
     // Debounced DB write (300ms) — coalesces rapid keystrokes
-    const numVal = value === '' ? null : Number(value);
-    const pending = pendingSetWritesRef.current.get(set.id);
-    if (pending) {
-      clearTimeout(pending.timer);
-      pending.data[field] = numVal;
-      pending.timer = setTimeout(() => {
-        updateWorkoutSet(set.id, pending.data).catch(e => Sentry.captureException(e));
-        pendingSetWritesRef.current.delete(set.id);
-      }, 300);
-    } else {
-      const data: Record<string, unknown> = { [field]: numVal };
-      const timer = setTimeout(() => {
-        updateWorkoutSet(set.id, data).catch(e => Sentry.captureException(e));
-        pendingSetWritesRef.current.delete(set.id);
-      }, 300);
-      pendingSetWritesRef.current.set(set.id, { timer, data });
-    }
-  }, [lastActiveBlockRef, updateBlockSets]);
+    const dbPatch = { [field]: numVal, ...(field === 'rpe' && { tag: rpeTag, rpe_previous_tag: previousTag ?? null }), ...(clearsCompletion && { is_completed: false }) } as Partial<WorkoutSet>;
+    saveSet(set.id, dbPatch, true)
+      .catch(e => Sentry.captureException(e));
+  }, [lastActiveBlockRef, blocksRef, editSet, saveSet]);
 
   const handleCycleTag = useCallback((blockIdx: number, setIdx: number) => {
     const block = blocksRef.current[blockIdx];
@@ -166,20 +167,8 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     const newTag = tags[(idx + 1) % tags.length];
 
     // Compute RPE side-effect based on new tag
-    const rpeUpdate: Record<string, string | undefined> = {};
-    const dbUpdate: Record<string, unknown> = { tag: newTag };
-    if (newTag === 'warmup') {
-      rpeUpdate.rpe = '';
-      dbUpdate.rpe = null;
-    } else if (newTag === 'failure') {
-      rpeUpdate.rpe = '';
-      dbUpdate.rpe = null;
-    }
-
-    updateBlockSets(blockIdx, (sets) => {
-      sets[setIdx] = { ...sets[setIdx], tag: newTag, ...rpeUpdate };
-      return sets;
-    });
+    const clearsRpe = newTag === 'warmup' || newTag === 'failure' || (set.tag === 'failure' && set.rpe === '10');
+    editSet(blockIdx, setIdx, { tag: newTag, rpePreviousTag: undefined, ...(clearsRpe && { rpe: '' }) });
 
     // Fold any in-flight debounced write for this set into this one instead of racing it.
     //
@@ -188,16 +177,8 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     // rpe = null for the new warmup/failure tag, and 300ms later the stale write put the RPE
     // back — persisting a warmup set with an RPE, which then syncs, reaches the coach, and
     // feeds e1RM/PR math on reload. handleDeleteSet and handleRemoveExercise already cancel.
-    const pending = pendingSetWritesRef.current.get(set.id);
-    if (pending) {
-      clearTimeout(pending.timer);
-      pendingSetWritesRef.current.delete(set.id);
-      // Keep the user's pending weight/reps edits; this tag change wins on tag/rpe.
-      Object.assign(dbUpdate, { ...pending.data, ...dbUpdate });
-    }
-
-    updateWorkoutSet(set.id, dbUpdate).catch(e => Sentry.captureException(e));
-  }, [updateBlockSets, pendingSetWritesRef]);
+    saveSet(set.id, { tag: newTag, ...(set.rpePreviousTag && { rpe_previous_tag: null }), ...(clearsRpe && { rpe: null }) } as Partial<WorkoutSet>).catch(e => Sentry.captureException(e));
+  }, [blocksRef, editSet, saveSet]);
 
   const handleAddSet = useCallback(async (blockIdx: number) => {
     const workout = workoutRef.current;
@@ -207,37 +188,27 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     if (!block) return;
 
     const exerciseId = block.exercise.id;
-    const newSetNumber = block.sets.length + 1;
-    const blockExerciseOrder = block.sets[0]?.exercise_order ?? 0;
+    changingBlocks.current++;
+    const ws = await appendSetToBlock(workout.id, exerciseId).catch(error => {
+      Sentry.captureException(error);
+      Alert.alert('Could not add set', 'Please try again.');
+      return null;
+    }).finally(() => { changingBlocks.current--; });
+    if (!ws || workoutRef.current?.id !== workout.id) return;
 
-    const { previousSets } = await getExerciseHistoryData(exerciseId);
-    const ws = await addWorkoutSet({
-      workout_id: workout.id,
-      exercise_id: exerciseId,
-      set_number: newSetNumber,
-      reps: null,
-      weight: null,
-      tag: 'working',
-      rpe: null,
-      is_completed: false,
-      notes: null,
-      exercise_order: blockExerciseOrder,
-    });
-
-    // Resolve by exercise id: two awaits happened above, and auto-reorder may have moved
+    // Resolve by exercise id: the insert was awaited above, and auto-reorder may have moved
     // this block in the meantime.
     updateBlockSetsById(exerciseId, (sets) => {
       sets.push({
         id: ws.id,
         exercise_id: exerciseId,
-        set_number: newSetNumber,
+        set_number: ws.set_number,
         weight: '',
         reps: '',
         rpe: '',
         tag: 'working',
         is_completed: false,
-        exercise_order: blockExerciseOrder,
-        previous: previousSets[newSetNumber - 1] ?? null,
+        exercise_order: sets[0]?.exercise_order ?? ws.exercise_order,
       });
       return sets;
     });
@@ -249,17 +220,16 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     if (!set) return;
     if (deletingSetIdsRef.current.has(set.id)) return;
     deletingSetIdsRef.current.add(set.id);
+    changingBlocks.current++;
     const setId = set.id;
     try {
       // Don't allow deleting the last set
       if (block.sets.length <= 1) return;
+      const workoutId = workoutRef.current?.id;
+      if (!workoutId || !await deleteSetFromBlock(workoutId, block.exercise.id, setId)) return;
 
       // Cancel any pending debounced write for this set
-      const pendingWrite = pendingSetWritesRef.current.get(set.id);
-      if (pendingWrite) {
-        clearTimeout(pendingWrite.timer);
-        pendingSetWritesRef.current.delete(set.id);
-      }
+      discard(set.id);
 
       // Clear PR badge if deleting a PR set and revert bestE1RM
       if (prSetIdsRef.current.has(set.id)) {
@@ -283,15 +253,11 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
       }
 
       Vibration.vibrate(10);
-      await deleteWorkoutSet(set.id);
       LayoutAnimation.configureNext({
         duration: 250,
         update: { type: LayoutAnimation.Types.easeInEaseOut },
         delete: { type: LayoutAnimation.Types.easeInEaseOut, property: LayoutAnimation.Properties.opacity },
       });
-
-      // Compute remaining sets before state update for DB persistence
-      const remainingSets = block.sets.filter(s => s.id !== setId);
 
       // Resolve block by exercise id and the set by its own id — the DB delete above was
       // awaited, so both blockIdx and setIdx may be stale by now.
@@ -301,12 +267,12 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
         sets.filter(s => s.id !== setId).map((s, i) => ({ ...s, set_number: i + 1 })),
       );
 
-      // Persist renumbered set_numbers to SQLite
-      await Promise.all(
-        remainingSets.map((s, i) => updateWorkoutSet(s.id, { set_number: i + 1 })),
-      );
+    } catch (error) {
+      Sentry.captureException(error);
+      Alert.alert('Could not delete set', 'Please try again.');
     } finally {
       deletingSetIdsRef.current.delete(setId);
+      changingBlocks.current--;
     }
   }, [updateBlockSetsById]);
 
@@ -314,16 +280,13 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     updateBlock(blockIdx, (block) => ({ ...block, machineNotesExpanded: !block.machineNotesExpanded }));
   }, [updateBlock]);
 
-  const handleToggleRestTimer = useCallback((blockIdx: number) => {
-    updateBlock(blockIdx, (block) => ({ ...block, restEnabled: !block.restEnabled }));
-  }, [updateBlock]);
-
   const handleAdjustExerciseRest = useCallback((blockIdx: number, delta: number) => {
-    updateBlock(blockIdx, (block) => {
-      const newSeconds = Math.max(15, block.restSeconds + delta);
-      // If adjusting, also ensure timer is enabled
-      return { ...block, restSeconds: newSeconds, restEnabled: true };
-    });
+    const block = blocksRef.current[blockIdx];
+    const workout = workoutRef.current;
+    if (!block || !workout) return;
+    const seconds = Math.max(15, block.restSeconds + delta);
+    updateBlock(blockIdx, b => ({ ...b, restSeconds: seconds, restEnabled: true }));
+    saveWorkoutRest(workout.id, block.exercise.id, seconds, true).catch(e => Sentry.captureException(e));
   }, [updateBlock]);
 
   const handleMachineNotesChange = useCallback((blockIdx: number, text: string) => {
@@ -353,16 +316,24 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
             // not blockIdx: the Alert dismisses immediately, so the user can complete a set
             // while the deletes below are in flight and auto-reorder will splice the array.
             const exerciseId = block.exercise.id;
+            const workoutId = workoutRef.current?.id;
+            if (!workoutId) return;
+            changingBlocks.current++;
+            try {
+              await deleteExerciseBlock(workoutId, exerciseId);
+            } catch (error) {
+              Sentry.captureException(error);
+              Alert.alert('Could not remove exercise', 'Please try again.');
+              return;
+            } finally {
+              changingBlocks.current--;
+            }
             const currentBlock = blocksRef.current.find(b => b.exercise.id === exerciseId);
             const setsToDelete = currentBlock ? currentBlock.sets : block.sets;
             // Cancel any pending debounced writes for sets being deleted, otherwise
             // they fire after deleteWorkoutSet and hit nonexistent rows.
             for (const set of setsToDelete) {
-              const pending = pendingSetWritesRef.current.get(set.id);
-              if (pending) {
-                clearTimeout(pending.timer);
-                pendingSetWritesRef.current.delete(set.id);
-              }
+              discard(set.id);
             }
             // Clean up PR state for any PR sets in this block
             const prIdsToRemove = setsToDelete.filter(s => prSetIdsRef.current.has(s.id));
@@ -374,9 +345,6 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
             // Clean up e1RM caches for the removed exercise
             originalBestE1RMRef.current.delete(block.exercise.id);
             currentBestE1RMRef.current.delete(block.exercise.id);
-            for (const set of setsToDelete) {
-              await deleteWorkoutSet(set.id);
-            }
             LayoutAnimation.configureNext({
               duration: 300,
               update: { type: LayoutAnimation.Types.easeInEaseOut },
@@ -396,13 +364,14 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     currentBestE1RMRef,
     prSetIdsRef,
     flushPendingSetWrites,
+    changingBlocks,
+    saveSet,
     clearPendingSetWrites,
     handleSetChange,
     handleCycleTag,
     handleAddSet,
     handleDeleteSet,
     handleToggleMachineNotes,
-    handleToggleRestTimer,
     handleAdjustExerciseRest,
     handleMachineNotesChange,
     handleRemoveExercise,

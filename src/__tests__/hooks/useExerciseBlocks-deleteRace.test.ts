@@ -10,7 +10,7 @@ import { createMockExercise } from '../helpers/factories';
 jest.mock('../../services/database', () => ({
   addWorkoutSet: jest.fn().mockResolvedValue({ id: 'new-set' }),
   updateWorkoutSet: jest.fn().mockResolvedValue(undefined),
-  deleteWorkoutSet: jest.fn().mockResolvedValue(undefined),
+  deleteSetFromBlock: jest.fn().mockResolvedValue(true),
 }));
 
 jest.mock('../../utils/exerciseHistory', () => ({
@@ -31,7 +31,6 @@ function makeBlock(): ExerciseBlock {
       rpe: '',
       tag: 'working',
       is_completed: false,
-      previous: null,
       exercise_order: 1,
     })),
     lastTime: null,
@@ -69,7 +68,7 @@ describe('Batch 2 Task 4: handleDeleteSet rapid-succession guard', () => {
     });
 
     // Only one delete should have fired for s1
-    const deletesS1 = (db.deleteWorkoutSet as jest.Mock).mock.calls.filter(([id]) => id === 's1');
+    const deletesS1 = (db.deleteSetFromBlock as jest.Mock).mock.calls.filter(([, , id]) => id === 's1');
     expect(deletesS1.length).toBe(1);
     // State should reflect exactly one deletion (2 sets remain, not 1)
     expect(result.current.exerciseBlocks[0].sets.length).toBe(2);
@@ -97,7 +96,7 @@ describe('Batch 2 Task 4: handleDeleteSet rapid-succession guard', () => {
     });
 
     // Both deletes should fire because they target different sets
-    expect(db.deleteWorkoutSet).toHaveBeenCalledWith('s1');
-    expect(db.deleteWorkoutSet).toHaveBeenCalledWith('s2');
+    expect(db.deleteSetFromBlock).toHaveBeenCalledWith('w1', 'ex-1', 's1');
+    expect(db.deleteSetFromBlock).toHaveBeenCalledWith('w1', 'ex-1', 's2');
   });
 });

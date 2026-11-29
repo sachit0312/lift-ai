@@ -302,6 +302,11 @@ export async function updateWorkoutActivityForRest(
   }
 }
 
+/** Preserve the rest session identity when JS resumes a timer after a cold launch. */
+export function restoreRestSessionId(sessionId: string): void {
+  currentRestSessionId = sessionId;
+}
+
 /**
  * Stop the persistent workout activity.
  */

@@ -73,7 +73,11 @@ function buildPagingQuery(pageFn: (page: number) => any[], log: { ranges: [numbe
 }
 
 function emptySetsHandler() {
-  return { select: jest.fn().mockReturnValue({ in: jest.fn().mockResolvedValue({ data: [], error: null }) }) };
+  return {
+    select: () => ({
+      in: () => ({ order: () => ({ limit: async () => ({ data: [], error: null, count: 0 }) }) }),
+    }),
+  };
 }
 
 beforeEach(() => {

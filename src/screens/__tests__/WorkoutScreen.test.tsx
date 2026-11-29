@@ -1,5 +1,6 @@
 import React from 'react';
-import { render, fireEvent, waitFor, act } from '@testing-library/react-native';
+import { colors } from '../../theme';
+import { render, fireEvent, waitFor, act, within } from '@testing-library/react-native';
 
 // ─── Mocks ───
 
@@ -14,6 +15,9 @@ jest.mock('../../services/database', () => ({
     template_id: null,
   }),
   finishWorkout: jest.fn().mockResolvedValue(undefined),
+  publishWorkoutStart: jest.fn().mockResolvedValue(undefined),
+  saveExerciseRestDefault: jest.fn().mockResolvedValue(undefined),
+  saveWorkoutRest: jest.fn().mockResolvedValue(undefined),
   addWorkoutSet: jest.fn().mockImplementation(async (params: any) => ({
     id: `ws-${params.set_number}`,
     ...params,
@@ -23,7 +27,9 @@ jest.mock('../../services/database', () => ({
   ),
   getWorkoutSets: jest.fn().mockResolvedValue([]),
   updateWorkoutSet: jest.fn().mockResolvedValue(undefined),
-  deleteWorkoutSet: jest.fn().mockResolvedValue(undefined),
+  deleteSetFromBlock: jest.fn().mockResolvedValue(true),
+  deleteExerciseBlock: jest.fn().mockResolvedValue(undefined),
+  appendSetToBlock: jest.fn().mockResolvedValue({ id: 'extra-set', set_number: 2, exercise_order: 1 }),
   deleteWorkout: jest.fn().mockResolvedValue(undefined),
   getExerciseHistory: jest.fn().mockResolvedValue([]),
   getAllExercises: jest.fn().mockResolvedValue([
@@ -31,6 +37,7 @@ jest.mock('../../services/database', () => ({
   ]),
   getBulkExercises: jest.fn().mockResolvedValue([]),
   getUpcomingWorkoutForToday: jest.fn().mockResolvedValue(null),
+  getUpcomingWorkoutById: jest.fn().mockResolvedValue(null),
   createExercise: jest.fn().mockResolvedValue({ id: 'new-ex', name: 'Test Exercise', type: 'weighted', muscle_groups: [], training_goal: 'hypertrophy', description: '' }),
   getUserExerciseNotes: jest.fn().mockResolvedValue(null),
   getUserExerciseNotesBatch: jest.fn().mockResolvedValue(new Map()),
@@ -103,7 +110,7 @@ import {
   updateWorkoutSet,
   updateExerciseMachineNotes,
   deleteWorkout,
-  deleteWorkoutSet,
+  deleteSetFromBlock,
   getAllTemplates,
   getTemplateExercises,
   getExerciseHistory,
@@ -141,6 +148,8 @@ function resetDefaultMockImplementations() {
     template_id: null,
   });
   databaseMocks.finishWorkout.mockResolvedValue(undefined);
+  databaseMocks.publishWorkoutStart.mockResolvedValue(undefined);
+  databaseMocks.saveWorkoutRest.mockResolvedValue(undefined);
   databaseMocks.addWorkoutSet.mockImplementation(async (params: any) => ({
     id: `ws-${params.set_number}`,
     ...params,
@@ -150,7 +159,9 @@ function resetDefaultMockImplementations() {
   );
   databaseMocks.getWorkoutSets.mockResolvedValue([]);
   databaseMocks.updateWorkoutSet.mockResolvedValue(undefined);
-  databaseMocks.deleteWorkoutSet.mockResolvedValue(undefined);
+  databaseMocks.deleteSetFromBlock.mockResolvedValue(true);
+  databaseMocks.deleteExerciseBlock.mockResolvedValue(undefined);
+  databaseMocks.appendSetToBlock.mockResolvedValue({ id: 'extra-set', set_number: 2, exercise_order: 1 });
   databaseMocks.deleteWorkout.mockResolvedValue(undefined);
   databaseMocks.getExerciseHistory.mockResolvedValue([]);
   databaseMocks.getAllExercises.mockResolvedValue([
@@ -158,6 +169,7 @@ function resetDefaultMockImplementations() {
   ]);
   databaseMocks.getBulkExercises.mockResolvedValue([]);
   databaseMocks.getUpcomingWorkoutForToday.mockResolvedValue(null);
+  databaseMocks.getUpcomingWorkoutById.mockResolvedValue(null);
   databaseMocks.createExercise.mockResolvedValue({ id: 'new-ex', name: 'Test Exercise', type: 'weighted', muscle_groups: [], training_goal: 'hypertrophy', description: '' });
   databaseMocks.getUserExerciseNotes.mockResolvedValue(null);
   databaseMocks.getUserExerciseNotesBatch.mockResolvedValue(new Map());
@@ -183,7 +195,7 @@ function resetDefaultMockImplementations() {
   liveActivityMocks.stopRestTimerActivity.mockReturnValue(undefined);
   liveActivityMocks.requestNotificationPermissions.mockResolvedValue(undefined);
   liveActivityMocks.getCurrentMaxRestSeconds.mockReturnValue(0);
-  liveActivityMocks.startWorkoutActivity.mockReturnValue(undefined);
+  liveActivityMocks.startWorkoutActivity.mockResolvedValue(undefined);
   liveActivityMocks.updateWorkoutActivityForSet.mockResolvedValue(undefined);
   liveActivityMocks.updateWorkoutActivityForRest.mockResolvedValue(undefined);
   liveActivityMocks.stopWorkoutActivity.mockResolvedValue(undefined);
@@ -220,6 +232,31 @@ describe('WorkoutScreen', () => {
     await waitFor(() => {
       expect(getByTestId('finish-workout-btn')).toBeTruthy();
     });
+  });
+
+  it('starts a requested routine once and acknowledges its request ID', async () => {
+    const routine = { id: 'routine-1', name: 'Upper body', user_id: 'local', created_at: '2026-01-01', updated_at: '2026-01-01' };
+    databaseMocks.getAllTemplates.mockResolvedValue([routine]);
+    const handled = jest.fn();
+    const request = { id: 'routine-1', requestId: 'request-1' };
+    const screen = render(<WorkoutScreen startTemplateRequest={request} onStartTemplateHandled={handled} />);
+
+    await waitFor(() => expect(databaseMocks.startWorkout).toHaveBeenCalledWith('routine-1', null, true));
+    await waitFor(() => expect(handled).toHaveBeenCalledTimes(1));
+    screen.rerender(<WorkoutScreen startTemplateRequest={request} onStartTemplateHandled={handled} />);
+    expect(databaseMocks.startWorkout).toHaveBeenCalledTimes(1);
+  });
+
+  it('finds a newly created routine in SQLite when the cached list is stale', async () => {
+    const routine = { id: 'new-routine', name: 'New routine', user_id: 'local', created_at: '2026-01-01', updated_at: '2026-01-01' };
+    databaseMocks.getAllTemplates.mockResolvedValueOnce([]).mockResolvedValue([routine]);
+    const handled = jest.fn();
+    render(<WorkoutScreen
+      startTemplateRequest={{ id: 'new-routine', requestId: 'request-new' }}
+      onStartTemplateHandled={handled}
+    />);
+    await waitFor(() => expect(databaseMocks.startWorkout).toHaveBeenCalledWith('new-routine', null, true));
+    await waitFor(() => expect(handled).toHaveBeenCalledTimes(1));
   });
 
   it('adds exercise and toggles checkbox to complete set', async () => {
@@ -343,6 +380,40 @@ describe('WorkoutScreen', () => {
     });
   });
 
+  it('creates and adds an exercise only once on a rapid double tap', async () => {
+    const result = render(<WorkoutScreen />);
+    await waitFor(() => expect(result.getByTestId('start-empty-workout')).toBeTruthy());
+    await act(async () => { fireEvent.press(result.getByTestId('start-empty-workout')); });
+    await waitFor(() => expect(result.getByTestId('add-exercise-btn')).toBeTruthy());
+    await act(async () => { fireEvent.press(result.getByTestId('add-exercise-btn')); });
+    await act(async () => { fireEvent.press(result.getByText('Create New Exercise')); });
+    fireEvent.changeText(result.getByTestId('workout-exercise-name-input'), 'Test Exercise');
+    await act(async () => {
+      fireEvent.press(result.getByText('Save & Add to Workout'));
+      fireEvent.press(result.getByText('Save & Add to Workout'));
+    });
+    await waitFor(() => expect(result.getByTestId('check-0-0')).toBeTruthy());
+    expect(databaseMocks.createExercise).toHaveBeenCalledTimes(1);
+    expect(databaseMocks.addWorkoutSet).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries adding a newly saved exercise without creating another definition', async () => {
+    databaseMocks.addWorkoutSet.mockRejectedValueOnce(new Error('insert failed'));
+    const result = render(<WorkoutScreen />);
+    await waitFor(() => expect(result.getByTestId('start-empty-workout')).toBeTruthy());
+    await act(async () => { fireEvent.press(result.getByTestId('start-empty-workout')); });
+    await waitFor(() => expect(result.getByTestId('add-exercise-btn')).toBeTruthy());
+    await act(async () => { fireEvent.press(result.getByTestId('add-exercise-btn')); });
+    await act(async () => { fireEvent.press(result.getByText('Create New Exercise')); });
+    fireEvent.changeText(result.getByTestId('workout-exercise-name-input'), 'Test Exercise');
+    await act(async () => { fireEvent.press(result.getByText('Save & Add to Workout')); });
+    expect(result.getByTestId('workout-exercise-name-input').props.value).toBe('Test Exercise');
+    await act(async () => { fireEvent.press(result.getByText('Save & Add to Workout')); });
+    await waitFor(() => expect(result.getByTestId('check-0-0')).toBeTruthy());
+    expect(databaseMocks.createExercise).toHaveBeenCalledTimes(1);
+    expect(databaseMocks.addWorkoutSet).toHaveBeenCalledTimes(2);
+  });
+
   it('header shows two-row layout with timer and progress', async () => {
     const { getByTestId } = render(<WorkoutScreen />);
 
@@ -425,7 +496,7 @@ describe('WorkoutScreen', () => {
     );
   });
 
-  it('shows rest timer toggle in exercise block', async () => {
+  it('shows rest duration controls in the exercise block', async () => {
     const { getByTestId, getByText } = render(<WorkoutScreen />);
 
     // Start empty workout
@@ -440,7 +511,7 @@ describe('WorkoutScreen', () => {
 
     // Wait for rest timer toggle to appear
     await waitFor(() => {
-      expect(getByTestId('rest-timer-toggle-0')).toBeTruthy();
+      expect(getByText('Rest timer')).toBeTruthy();
     });
   });
 
@@ -477,7 +548,8 @@ describe('WorkoutScreen', () => {
     await waitFor(() => expect(getByText('Bench Press')).toBeTruthy());
     await act(async () => { fireEvent.press(getByText('Bench Press')); });
 
-    // Wait for remove exercise button to appear
+    await act(async () => { fireEvent.press(getByTestId('exercise-settings-0')); });
+    // Open the exercise settings before removing it.
     await waitFor(() => expect(getByTestId('remove-exercise-0')).toBeTruthy());
   });
 
@@ -630,58 +702,36 @@ describe('WorkoutScreen', () => {
       });
     });
 
-    it('hides RPE input for failure sets (empty view like warmup)', async () => {
+    it('lets a failure set be corrected through the RPE picker', async () => {
       const result = render(<WorkoutScreen />);
       await startWorkoutWithExercise(result);
-
-      // Cycle to warmup, then failure
-      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-
-      // RPE element should be a View spacer (no onChangeText), no "10" text
-      await waitFor(() => {
-        const rpeEl = result.getByTestId('rpe-0-0');
-        expect(rpeEl.props.onChangeText).toBeUndefined();
-      });
-    });
-
-    it('restores editable RPE when cycling from failure to drop', async () => {
-      const result = render(<WorkoutScreen />);
-      await startWorkoutWithExercise(result);
-
-      // Cycle: working → warmup → failure → drop
-      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-
-      // RPE should be editable again (TextInput with onChangeText)
-      await waitFor(() => {
-        const rpeEl = result.getByTestId('rpe-0-0');
-        expect(rpeEl.props.onChangeText).toBeDefined();
-      });
-    });
-
-    it('RPE cleared when cycling failure to drop (editable, empty)', async () => {
-      const result = render(<WorkoutScreen />);
-      await startWorkoutWithExercise(result);
-
-      // Cycle: working → warmup → failure (RPE nulled) → drop (editable, empty)
-      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-
-      // RPE should be editable TextInput with empty value (failure didn't set it)
-      await waitFor(() => {
-        const rpeEl = result.getByTestId('rpe-0-0');
-        expect(rpeEl.props.onChangeText).toBeDefined();
-        expect(rpeEl.props.value).toBe('');
-      });
+      fireEvent.press(result.getByTestId('rpe-0-0'));
+      fireEvent.press(result.getByTestId('rpe-choice-10'));
+      expect(result.getByText('F')).toBeTruthy();
+      fireEvent.press(result.getByTestId('rpe-0-0'));
+      fireEvent.press(result.getByTestId('rpe-choice-8'));
+      expect(result.queryByText('F')).toBeNull();
+      expect(result.getByText('8')).toBeTruthy();
     });
   });
 
   // ─── Live Activity integration ───
 
   describe('Live Activity integration', () => {
+    it('allows rechecking a completed row after clearing and correcting reps', async () => {
+      const view = render(<WorkoutScreen />);
+      await startWorkoutWithExercise(view);
+      fireEvent.changeText(view.getByTestId('weight-0-0'), '135');
+      fireEvent.changeText(view.getByTestId('reps-0-0'), '10');
+      fireEvent.press(view.getByTestId('check-0-0'));
+      await waitFor(() => expect(view.getByTestId('sets-progress').props.children[0]).toBe(1));
+      fireEvent.changeText(view.getByTestId('reps-0-0'), '');
+      await waitFor(() => expect(view.getByTestId('sets-progress').props.children[0]).toBe(0));
+      fireEvent.changeText(view.getByTestId('reps-0-0'), '8');
+      fireEvent.press(view.getByTestId('check-0-0'));
+      await waitFor(() => expect(updateWorkoutSet).toHaveBeenCalledWith('ws-1',
+        expect.objectContaining({ reps: 8, is_completed: true })));
+    });
     it('requests notification permissions on mount', async () => {
       render(<WorkoutScreen />);
 
@@ -748,8 +798,8 @@ describe('WorkoutScreen', () => {
       await act(async () => { fireEvent.press(result.getByTestId('check-0-0')); });
 
       // Wait for rest timer and press +15s
-      await waitFor(() => expect(result.getByText('+15s')).toBeTruthy());
-      await act(async () => { fireEvent.press(result.getByText('+15s')); });
+      await waitFor(() => expect(result.getByLabelText('Add 15 seconds of rest')).toBeTruthy());
+      await act(async () => { fireEvent.press(result.getByLabelText('Add 15 seconds of rest')); });
 
       expect(adjustRestTimerActivity).toHaveBeenCalledWith(15);
     });
@@ -773,36 +823,48 @@ describe('WorkoutScreen', () => {
 
       // Rest timer bar should appear (rest is enabled by default)
       await waitFor(() => {
-        expect(result.getByText(/Rest —/)).toBeTruthy();
+        expect(result.getByTestId('rest-owner')).toBeTruthy();
       });
     });
 
-    it('does not show rest timer when rest is toggled off', async () => {
+    it('saves an adjusted duration as the exercise default on request', async () => {
       const result = render(<WorkoutScreen />);
       await startWorkoutWithExercise(result);
-
-      // Toggle rest timer off
-      await act(async () => { fireEvent.press(result.getByTestId('rest-timer-toggle-0')); });
-
-      // Verify "Off" is displayed
-      await waitFor(() => {
-        expect(result.getByText('Off')).toBeTruthy();
-      });
-
-      // Enter weight and reps
-      await act(async () => {
-        fireEvent.changeText(result.getByTestId('weight-0-0'), '135');
-        fireEvent.changeText(result.getByTestId('reps-0-0'), '10');
-      });
-
-      // Complete the set
-      await act(async () => { fireEvent.press(result.getByTestId('check-0-0')); });
-
-      // Rest timer bar should NOT appear
-      await waitFor(() => {
-        expect(result.queryByText(/Rest —/)).toBeNull();
-      });
+      await act(async () => { fireEvent.press(result.getByLabelText('Add 15 seconds to Bench Press rest')); });
+      await act(async () => { fireEvent.press(result.getByTestId('save-rest-default-0')); });
+      expect(databaseMocks.saveExerciseRestDefault).toHaveBeenCalledWith('ex1', 105);
     });
+  });
+
+  it('keeps Row rest running when a late Bench set is logged or corrected', async () => {
+    const result = render(<WorkoutScreen />);
+    await startWorkoutFromTemplate(result, {
+      exercises: [
+        { id: 'row', name: 'Seated Cable Row', workingSets: 1, restSeconds: 90 },
+        { id: 'bench', name: 'Bench Press', workingSets: 2, restSeconds: 120 },
+      ],
+    });
+    await waitFor(() => expect(result.getByTestId('check-0-0')).toBeTruthy());
+    await act(async () => {
+      fireEvent.changeText(result.getByTestId('weight-0-0'), '100');
+      fireEvent.changeText(result.getByTestId('reps-0-0'), '8');
+    });
+    await act(async () => { fireEvent.press(result.getByTestId('check-0-0')); });
+    expect(result.getByTestId('rest-owner').props.children).toBe('Seated Cable Row');
+
+    await act(async () => { fireEvent.press(result.getByTestId('exercise-disclosure-1')); });
+    await act(async () => {
+      fireEvent.changeText(result.getByTestId('weight-1-0'), '135');
+      fireEvent.changeText(result.getByTestId('reps-1-0'), '8');
+    });
+    await act(async () => { fireEvent.press(result.getByTestId('check-1-0')); });
+    expect(result.getByTestId('rest-owner').props.children).toBe('Seated Cable Row');
+    await act(async () => { fireEvent.press(result.getByTestId('check-1-0')); });
+    expect(result.getByTestId('rest-owner').props.children).toBe('Seated Cable Row');
+    await act(async () => { fireEvent.press(result.getByTestId('check-1-0')); });
+    expect(result.getByTestId('rest-owner').props.children).toBe('Seated Cable Row');
+    await act(async () => { fireEvent.press(result.getByLabelText('Skip rest')); });
+    expect(result.queryByTestId('rest-owner')).toBeNull();
   });
 
   // ─── Batch 1: Exercise Notes ───
@@ -816,7 +878,7 @@ describe('WorkoutScreen', () => {
       expect(result.queryByTestId('machine-notes-0')).toBeNull();
 
       // Tap Notes button
-      await act(async () => { fireEvent.press(result.getByText('Machine')); });
+      await act(async () => { fireEvent.press(result.getByTestId('exercise-settings-0')); });
 
       // Notes textarea should appear
       await waitFor(() => {
@@ -824,7 +886,7 @@ describe('WorkoutScreen', () => {
       });
 
       // Tap again to hide
-      await act(async () => { fireEvent.press(result.getByText('Hide Settings')); });
+      await act(async () => { fireEvent.press(result.getByLabelText('Hide settings for Bench Press')); });
 
       await waitFor(() => {
         expect(result.queryByTestId('machine-notes-0')).toBeNull();
@@ -837,7 +899,7 @@ describe('WorkoutScreen', () => {
       await startWorkoutWithExercise(result);
 
       // Show notes
-      await act(async () => { fireEvent.press(result.getByText('Machine')); });
+      await act(async () => { fireEvent.press(result.getByTestId('exercise-settings-0')); });
       await waitFor(() => expect(result.getByTestId('machine-notes-0')).toBeTruthy());
 
       // Type in notes
@@ -862,7 +924,7 @@ describe('WorkoutScreen', () => {
       await startWorkoutWithExercise(result);
 
       // Show notes
-      await act(async () => { fireEvent.press(result.getByText('Machine')); });
+      await act(async () => { fireEvent.press(result.getByTestId('exercise-settings-0')); });
       await waitFor(() => expect(result.getByTestId('machine-notes-0')).toBeTruthy());
 
       // Type rapidly
@@ -891,7 +953,7 @@ describe('WorkoutScreen', () => {
       await startWorkoutWithExercise(result);
 
       // Show notes and type (but don't advance timers — debounce pending)
-      await act(async () => { fireEvent.press(result.getByText('Machine')); });
+      await act(async () => { fireEvent.press(result.getByTestId('exercise-settings-0')); });
       await waitFor(() => expect(result.getByTestId('machine-notes-0')).toBeTruthy());
       await act(async () => {
         fireEvent.changeText(result.getByTestId('machine-notes-0'), 'Pending note');
@@ -937,7 +999,7 @@ describe('WorkoutScreen', () => {
       await startWorkoutWithExercise(result);
 
       // Show notes and type (but don't advance timers — debounce pending)
-      await act(async () => { fireEvent.press(result.getByText('Machine')); });
+      await act(async () => { fireEvent.press(result.getByTestId('exercise-settings-0')); });
       await waitFor(() => expect(result.getByTestId('machine-notes-0')).toBeTruthy());
       await act(async () => {
         fireEvent.changeText(result.getByTestId('machine-notes-0'), 'Should not save');
@@ -962,7 +1024,7 @@ describe('WorkoutScreen', () => {
       jest.useRealTimers();
     });
 
-    it('pre-expands notes when exercise has sticky notes', async () => {
+    it('shows saved equipment notes when settings are opened', async () => {
       // Override getUserExerciseNotes to return existing machine notes
       const { getUserExerciseNotes } = require('../../services/database');
       (getUserExerciseNotes as jest.Mock).mockResolvedValueOnce({ form_notes: null, machine_notes: 'Existing note' });
@@ -970,7 +1032,8 @@ describe('WorkoutScreen', () => {
       const result = render(<WorkoutScreen />);
       await startWorkoutWithExercise(result);
 
-      // Notes should be pre-expanded because exercise has sticky notes
+      expect(result.queryByTestId('machine-notes-0')).toBeNull();
+      fireEvent.press(result.getByTestId('exercise-settings-0'));
       await waitFor(() => {
         expect(result.getByTestId('machine-notes-0')).toBeTruthy();
         expect(result.getByDisplayValue('Existing note')).toBeTruthy();
@@ -1076,7 +1139,7 @@ describe('WorkoutScreen', () => {
       await act(async () => { fireEvent(result.getByTestId('set-tag-0-0'), 'longPress'); });
 
       // deleteWorkoutSet should be called
-      expect(deleteWorkoutSet).toHaveBeenCalledWith('ws-1');
+      expect(deleteSetFromBlock).toHaveBeenCalledWith('w1', 'ex1', 'ws-1');
     });
 
     it('does not delete the last remaining set on long-press', async () => {
@@ -1087,7 +1150,7 @@ describe('WorkoutScreen', () => {
       await act(async () => { fireEvent(result.getByTestId('set-tag-0-0'), 'longPress'); });
 
       // deleteWorkoutSet should NOT be called
-      expect(deleteWorkoutSet).not.toHaveBeenCalled();
+      expect(deleteSetFromBlock).not.toHaveBeenCalled();
     });
   });
 
@@ -1150,7 +1213,7 @@ describe('WorkoutScreen', () => {
         expect(result.getByTestId('finish-workout-btn')).toBeTruthy();
       });
 
-      expect(startWorkout).toHaveBeenCalledWith('t1');
+      expect(startWorkout).toHaveBeenCalledWith('t1', null, true);
     });
 
     it('closes modal on Cancel without starting workout', async () => {
@@ -1282,6 +1345,66 @@ describe('WorkoutScreen', () => {
       // Reset mock
       (getExerciseHistory as jest.Mock).mockResolvedValue([]);
     });
+
+    it('matches warmups and working sets separately and fills the displayed weight and reps', async () => {
+      databaseMocks.getExerciseHistory.mockResolvedValue([{
+        sets: [
+          { tag: 'warmup', weight: 45, reps: 8, is_completed: true },
+          { tag: 'working', weight: 135, reps: 5, is_completed: true },
+        ],
+      }]);
+
+      const result = render(<WorkoutScreen />);
+      await startWorkoutFromTemplate(result, {
+        exercises: [{ id: 'ex1', name: 'Bench Press', warmupSets: 2, workingSets: 1 }],
+      });
+
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('45');
+      expect(result.getByTestId('weight-0-1').props.placeholder).toBe('');
+      expect(result.getByTestId('weight-0-2').props.placeholder).toBe('135');
+      expect(result.getByTestId('reps-0-2').props.placeholder).toBe('5');
+
+      await act(async () => { fireEvent.press(result.getByTestId('check-0-1')); });
+      expect(updateWorkoutSet).not.toHaveBeenCalledWith('ws-2', expect.objectContaining({ is_completed: true }));
+      await act(async () => { fireEvent.press(result.getByTestId('check-0-2')); });
+      expect(updateWorkoutSet).toHaveBeenCalledWith('ws-3', expect.objectContaining({
+        weight: 135, reps: 5, is_completed: true,
+      }));
+    });
+
+    it('recalculates exact-tag history after adding, retagging, and deleting sets', async () => {
+      databaseMocks.getExerciseHistory.mockResolvedValue([{
+        sets: [
+          { tag: 'warmup', weight: 45, reps: 8, is_completed: true },
+          { tag: 'working', weight: 135, reps: 5, is_completed: true },
+          { tag: 'working', weight: 100, reps: 3, is_completed: false },
+          { tag: 'drop', weight: 95, reps: 10, is_completed: true },
+          { tag: 'working', weight: 125, reps: 6, is_completed: true },
+        ],
+      }]);
+
+      const result = render(<WorkoutScreen />);
+      await startWorkoutWithExercise(result);
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
+
+      await act(async () => { fireEvent.press(result.getByText('Add Set')); });
+      expect(result.getByTestId('weight-0-1').props.placeholder).toBe('125');
+      expect(getExerciseHistory).toHaveBeenCalledTimes(1);
+
+      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('45');
+      expect(result.getByTestId('weight-0-1').props.placeholder).toBe('135');
+      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('');
+      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('95');
+      await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
+      expect(result.getByTestId('weight-0-1').props.placeholder).toBe('125');
+
+      await act(async () => { fireEvent(result.getByTestId('set-tag-0-0'), 'longPress'); });
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
+      expect(result.queryByTestId('weight-0-1')).toBeNull();
+    });
   });
 
   // ─── Batch 2B: Upcoming Workout TARGET Column ───
@@ -1332,7 +1455,7 @@ describe('WorkoutScreen', () => {
       });
     });
 
-    it('uses purple placeholder color for target values', async () => {
+    it('uses muted placeholder color for suggested values', async () => {
       (getUpcomingWorkoutForToday as jest.Mock).mockResolvedValue(upcomingData);
 
       const result = render(<WorkoutScreen />);
@@ -1340,7 +1463,7 @@ describe('WorkoutScreen', () => {
 
       await waitFor(() => {
         const weightInput = result.getByTestId('weight-0-0');
-        expect(weightInput.props.placeholderTextColor).toBe('rgba(124, 92, 252, 0.45)');
+        expect(weightInput.props.placeholderTextColor).toBe(colors.textMuted);
       });
     });
 
@@ -1362,7 +1485,80 @@ describe('WorkoutScreen', () => {
 
       // Regular workout should use muted previous data placeholder color
       const weightInput = result.getByTestId('weight-0-0');
-      expect(weightInput.props.placeholderTextColor).toBe('rgba(107, 107, 114, 0.5)');
+      expect(weightInput.props.placeholderTextColor).toBe(colors.textMuted);
+    });
+
+    it('inserts targets once and keeps them with their rows after deleting the preceding warmup', async () => {
+      databaseMocks.getUpcomingWorkoutForToday.mockResolvedValue({
+        ...upcomingData,
+        exercises: [{
+          ...upcomingData.exercises[0],
+          sets: [
+            { id: 'us1', set_number: 1, tag: 'warmup', target_weight: 45, target_reps: 8 },
+            { id: 'us2', set_number: 2, tag: 'working', target_weight: 185, target_reps: 5, target_rpe: 8 },
+          ],
+        }],
+      });
+      const result = render(<WorkoutScreen />);
+      await startUpcomingWorkout(result);
+
+      expect(addWorkoutSetsBatch).toHaveBeenCalledWith([
+        expect.objectContaining({ set_number: 1, tag: 'warmup', target_weight: 45, target_reps: 8 }),
+        expect.objectContaining({ set_number: 2, tag: 'working', target_weight: 185, target_reps: 5, target_rpe: 8 }),
+      ]);
+      expect(updateWorkoutSet).not.toHaveBeenCalled();
+
+      await act(async () => { fireEvent(result.getByTestId('set-tag-0-0'), 'longPress'); });
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('185');
+      expect(within(result.getByTestId('rpe-0-0')).getByText('8')).toBeTruthy();
+      await act(async () => { fireEvent.press(result.getByText('Add Set')); });
+      expect(result.getByTestId('weight-0-1').props.placeholder).toBe('');
+
+      await act(async () => { fireEvent.press(result.getByTestId('check-0-0')); });
+      expect(updateWorkoutSet).toHaveBeenCalledWith('ws-2', expect.objectContaining({
+        weight: 185, reps: 5, rpe: 8, is_completed: true,
+      }));
+    });
+
+    it('restores zero weight, row targets, and coach tips when the source plan is gone', async () => {
+      databaseMocks.getActiveWorkout.mockResolvedValue({
+        id: 'w1',
+        started_at: new Date().toISOString(),
+        template_id: null,
+        upcoming_workout_id: 'removed-plan',
+        exercise_coach_notes: JSON.stringify({ ex1: 'Pause at the bottom' }),
+      });
+      databaseMocks.getBulkExercises.mockResolvedValue([mockExercise]);
+      databaseMocks.getWorkoutSets.mockResolvedValue([
+        {
+          id: 'saved-zero', exercise_id: 'ex1', set_number: 1, tag: 'warmup', is_completed: true,
+          weight: 0, reps: 8, rpe: null,
+        },
+        {
+          id: 'saved-target', exercise_id: 'ex1', set_number: 2, tag: 'working', is_completed: false,
+          weight: null, reps: null, rpe: null, target_weight: 0, target_reps: null, target_rpe: 7,
+        },
+      ]);
+      databaseMocks.getExerciseHistory.mockResolvedValue([{
+        sets: [{ tag: 'working', weight: 135, reps: 6, is_completed: true }],
+      }]);
+      const result = render(<WorkoutScreen />);
+      await waitFor(() => expect(result.getByTestId('weight-0-1')).toBeTruthy());
+
+      expect(databaseMocks.getUpcomingWorkoutById).toHaveBeenCalledWith('removed-plan');
+      expect(result.getByTestId('weight-0-0').props.value).toBe('0');
+      expect(result.getByTestId('weight-0-1').props.placeholder).toBe('0');
+      expect(result.getByTestId('weight-0-1').props.placeholderTextColor).toBe(colors.textMuted);
+      expect(result.getByTestId('reps-0-1').props.placeholder).toBe('6');
+      expect(result.getByTestId('reps-0-1').props.placeholderTextColor).toBe(colors.textMuted);
+      expect(within(result.getByTestId('rpe-0-1')).getByText('7')).toBeTruthy();
+      expect(result.getByText('Coach note')).toBeTruthy();
+      expect(result.getByText('Pause at the bottom')).toBeTruthy();
+
+      await act(async () => { fireEvent.press(result.getByTestId('check-0-1')); });
+      expect(updateWorkoutSet).toHaveBeenCalledWith('saved-target', expect.objectContaining({
+        weight: 0, reps: 6, rpe: 7, is_completed: true,
+      }));
     });
   });
 
@@ -1396,13 +1592,12 @@ describe('WorkoutScreen', () => {
       // Clear previous calls from set creation
       (updateWorkoutSet as jest.Mock).mockClear();
 
-      await act(async () => {
-        fireEvent.changeText(result.getByTestId('rpe-0-0'), '8');
-      });
+      fireEvent.press(result.getByTestId('rpe-0-0'));
+      fireEvent.press(result.getByTestId('rpe-choice-8'));
 
       // DB write is debounced (300ms) — wait for it to fire
       await waitFor(() => {
-        expect(updateWorkoutSet).toHaveBeenCalledWith('ws-1', { rpe: 8 });
+        expect(updateWorkoutSet).toHaveBeenCalledWith('ws-1', expect.objectContaining({ rpe: 8, tag: 'working' }));
       });
     });
 
@@ -1412,7 +1607,7 @@ describe('WorkoutScreen', () => {
 
       await waitFor(() => {
         const rpeInput = result.getByTestId('rpe-0-0');
-        expect(rpeInput.props.placeholder).toBe('—');
+        expect(within(rpeInput).getByText('—')).toBeTruthy();
       });
     });
   });
@@ -1456,7 +1651,7 @@ describe('WorkoutScreen', () => {
 
       // Verify rest timer is showing
       await waitFor(() => {
-        expect(result.getByText(/Rest —/)).toBeTruthy();
+        expect(result.getByTestId('rest-owner')).toBeTruthy();
       });
 
       await act(async () => {
@@ -1465,7 +1660,7 @@ describe('WorkoutScreen', () => {
 
       // Rest bar should still be showing (timer hasn't expired)
       await waitFor(() => {
-        expect(result.getByText(/Rest —/)).toBeTruthy();
+        expect(result.getByTestId('rest-owner')).toBeTruthy();
       });
     });
 
@@ -1544,7 +1739,7 @@ describe('WorkoutScreen', () => {
       await finishWorkoutFlow(result);
 
       // Wait for summary screen to confirm finish completed
-      await waitFor(() => expect(result.getByText('Workout Complete!')).toBeTruthy());
+      await waitFor(() => expect(result.getByText('Workout saved')).toBeTruthy());
 
       expect(stampExerciseOrder).toHaveBeenCalledWith('w1', [
         { id: 'ws-1', order: 1 },
@@ -1555,6 +1750,53 @@ describe('WorkoutScreen', () => {
   // ─── Batch 3 Review: F2 auto-reorder ───
 
   describe('F2 auto-reorder', () => {
+    it('keeps only the selected exercise open as its order changes', async () => {
+      const result = render(<WorkoutScreen />);
+      await startWorkoutFromTemplate(result, {
+        exercises: [
+          { id: 'ex-squat', name: 'Squat', workingSets: 1 },
+          { id: 'ex-bench', name: 'Bench Press', workingSets: 1 },
+        ],
+      });
+      await waitFor(() => expect(result.getByTestId('check-0-0')).toBeTruthy());
+      expect(result.queryByTestId('check-1-0')).toBeNull();
+      expect(result.queryByTestId('exercise-details-1')).toBeNull();
+      await act(async () => { fireEvent.press(result.getByText('Bench Press')); });
+      expect(result.queryByTestId('check-0-0')).toBeNull();
+      expect(result.getByTestId('check-1-0')).toBeTruthy();
+      expect(result.getByTestId('exercise-details-1')).toBeTruthy();
+      (stampExerciseOrder as jest.Mock).mockClear();
+      await act(async () => { fireEvent.press(result.getByTestId('open-workout-order')); });
+      await act(async () => { fireEvent.press(result.getByTestId('workout-order-up-1')); });
+      await act(async () => { fireEvent.press(result.getByTestId('done-workout-order')); });
+      expect(result.getByTestId('check-0-0')).toBeTruthy();
+      expect(result.queryByTestId('check-1-0')).toBeNull();
+      expect(stampExerciseOrder).toHaveBeenCalledTimes(1);
+    });
+
+    it('applies drag order through the same single durable update', async () => {
+      const result = render(<WorkoutScreen />);
+      await startWorkoutFromTemplate(result, {
+        exercises: [
+          { id: 'ex-squat', name: 'Squat', workingSets: 1 },
+          { id: 'ex-bench', name: 'Bench Press', workingSets: 1 },
+          { id: 'ex-row', name: 'Cable Row', workingSets: 1 },
+        ],
+      });
+      await waitFor(() => expect(result.getByTestId('open-workout-order')).toBeTruthy());
+      await act(async () => { fireEvent.press(result.getByTestId('exercise-disclosure-2')); });
+      (stampExerciseOrder as jest.Mock).mockClear();
+      await act(async () => { fireEvent.press(result.getByTestId('open-workout-order')); });
+      const list = result.getByTestId('workout-order-list');
+      const ordered = list.props.data;
+      await act(async () => { fireEvent(list, 'onDragEnd', { data: [ordered[2], ordered[0], ordered[1]] }); });
+      const reordered = result.getByTestId('workout-order-list').props.data;
+      expect(reordered.map((block: typeof ordered[number]) => block.sets[0].exercise_order)).toEqual([1, 2, 3]);
+      await act(async () => { fireEvent.press(result.getByTestId('done-workout-order')); });
+      expect(result.getByTestId('exercise-disclosure-0').props.accessibilityLabel).toBe('Collapse Cable Row');
+      expect(stampExerciseOrder).toHaveBeenCalledTimes(1);
+    });
+
     it('reorders out-of-position exercise on first set completion', async () => {
       const LayoutAnimation = require('react-native').LayoutAnimation;
       const configureNextSpy = jest.spyOn(LayoutAnimation, 'configureNext');
@@ -1567,7 +1809,9 @@ describe('WorkoutScreen', () => {
         ],
       });
 
-      // Wait for both exercises to be rendered
+      // Only one exercise is open at a time; open Bench before logging it.
+      await waitFor(() => expect(result.getByTestId('exercise-disclosure-1')).toBeTruthy());
+      await act(async () => { fireEvent.press(result.getByTestId('exercise-disclosure-1')); });
       await waitFor(() => expect(result.getByTestId('check-1-0')).toBeTruthy());
 
       const callCountBefore = configureNextSpy.mock.calls.length;
@@ -1597,7 +1841,8 @@ describe('WorkoutScreen', () => {
         ],
       });
 
-      // Wait for both exercises
+      await waitFor(() => expect(result.getByTestId('exercise-disclosure-1')).toBeTruthy());
+      await act(async () => { fireEvent.press(result.getByTestId('exercise-disclosure-1')); });
       await waitFor(() => expect(result.getByTestId('check-1-0')).toBeTruthy());
 
       // Complete first set of Bench (out of position -> triggers reorder)
@@ -1698,8 +1943,8 @@ describe('WorkoutScreen', () => {
 
       // Summary should show template changes
       await waitFor(() => {
-        expect(result.getByText('Template Changes Detected')).toBeTruthy();
-        expect(result.getByText('Update Template')).toBeTruthy();
+        expect(result.getByText('Routine changes')).toBeTruthy();
+        expect(result.getByText('Update routine')).toBeTruthy();
       });
     });
 
@@ -1738,14 +1983,14 @@ describe('WorkoutScreen', () => {
       await finishWorkoutFlow(result);
 
       // Wait for summary with template changes
-      await waitFor(() => expect(result.getByText('Update Template')).toBeTruthy());
+      await waitFor(() => expect(result.getByText('Update routine')).toBeTruthy());
 
-      // Press "Update Template" — triggers Alert.alert confirmation
-      await act(async () => { fireEvent.press(result.getByText('Update Template')); });
+      // Press "Update routine" — triggers Alert.alert confirmation
+      await act(async () => { fireEvent.press(result.getByText('Update routine')); });
 
       // Find the "Update Template?" alert and invoke the "Update" button
       const alertCall = mockAlert.mock.calls.find(
-        (c: any[]) => c[0] === 'Update Template?'
+        (c: any[]) => c[0] === 'Update routine?'
       );
       expect(alertCall).toBeDefined();
       const buttons = alertCall![2] as Array<{ text: string; onPress?: () => void }>;
@@ -1794,20 +2039,20 @@ describe('WorkoutScreen', () => {
       await finishWorkoutFlow(result);
 
       // Wait for summary with template changes
-      await waitFor(() => expect(result.getByText('Template Changes Detected')).toBeTruthy());
+      await waitFor(() => expect(result.getByText('Routine changes')).toBeTruthy());
 
       // Press "Done" — triggers "Discard Template Changes?" alert
       await act(async () => { fireEvent.press(result.getByText('Done')); });
 
       // Verify discard confirmation alert was shown
       const discardCall = mockAlert.mock.calls.find(
-        (c: any[]) => c[0] === 'Discard Template Changes?'
+        (c: any[]) => c[0] === 'Keep the original routine?'
       );
       expect(discardCall).toBeDefined();
 
       // Invoke "Discard" to actually dismiss
       const buttons = discardCall![2] as Array<{ text: string; onPress?: () => void }>;
-      const discardButton = buttons.find(b => b.text === 'Discard');
+      const discardButton = buttons.find(b => b.text === 'Keep routine');
       await act(async () => { discardButton?.onPress?.(); });
 
       // Should NOT have called applyWorkoutChangesToTemplate

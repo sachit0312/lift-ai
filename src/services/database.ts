@@ -1,6 +1,7 @@
 import * as SQLite from 'expo-sqlite';
 import * as Sentry from '@sentry/react-native';
 import { supabase } from './supabase';
+import { isSampleProfile } from './sampleProfile';
 import uuid from '../utils/uuid';
 import { calculateEstimated1RM, calculateE1RM, FRESHNESS_HALF_LIFE_DAYS } from '../utils/oneRepMax';
 import type { E1RMResult } from '../types/oneRepMax';
@@ -25,6 +26,7 @@ interface ExerciseRow {
 }
 
 interface ExerciseNotesRow {
+  default_rest_seconds?: number | null;
   exercise_id: string;
   form_notes: string | null;
   machine_notes: string | null;
@@ -47,6 +49,7 @@ interface WorkoutRow {
 
 /** Raw row from workout_sets table — is_completed is 0/1 integer in SQLite */
 interface WorkoutSetRow {
+  rpe_previous_tag?: 'working' | 'drop' | null;
   id: string;
   workout_id: string;
   exercise_id: string;
@@ -173,7 +176,7 @@ interface UpcomingWorkoutSetRow {
 
 // ─── Helpers ───
 
-function safeJsonParse<T>(str: string | null, fallback: T): T {
+export function safeJsonParse<T>(str: string | null, fallback: T): T {
   if (!str) return fallback;
   try {
     return JSON.parse(str);
@@ -243,7 +246,9 @@ let dbInitPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let dbResetPromise: Promise<void> | null = null;
 let databaseResetFailure: Error | null = null;
 
-export const DB_NAME = 'workout-enhanced.db';
+export const DB_NAME = isSampleProfile ? 'liftai-sample.db' : 'workout-enhanced.db';
+// Legacy membership can seed a missing row, but its cached defaults have no edit timestamp.
+export const LEGACY_TEMPLATE_REVISION = 'legacy-membership';
 
 const RESET_TABLES = [
   'upcoming_workout_sets',
@@ -251,7 +256,10 @@ const RESET_TABLES = [
   'upcoming_workouts',
   'workout_sets',
   'workouts',
+  'template_exercise_changes',
+  'template_order_changes',
   'template_exercises',
+  'template_deletions',
   'templates',
   'user_exercise_notes',
   'exercises',
@@ -331,10 +339,19 @@ export async function getDb(): Promise<SQLite.SQLiteDatabase> {
   if (db) return db;
   if (!dbInitPromise) {
     dbInitPromise = (async () => {
-      db = await SQLite.openDatabaseAsync(DB_NAME);
-      await initSchema(db);
-      return db;
-    })();
+      const opened = await SQLite.openDatabaseAsync(DB_NAME);
+      try {
+        await initSchema(opened);
+        db = opened;
+        return opened;
+      } catch (error) {
+        await opened.closeAsync().catch(e => Sentry.captureException(e));
+        throw error;
+      }
+    })().catch(error => {
+      dbInitPromise = null;
+      throw error;
+    });
   }
   return dbInitPromise;
 }
@@ -622,6 +639,15 @@ async function initSchema(database: SQLite.SQLiteDatabase) {
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS template_deletions (
+      id TEXT PRIMARY KEY
+    );
+
+    CREATE TABLE IF NOT EXISTS template_order_changes (
+      template_id TEXT PRIMARY KEY REFERENCES templates(id) ON DELETE CASCADE,
+      revision TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS template_exercises (
       id TEXT PRIMARY KEY,
       template_id TEXT NOT NULL,
@@ -630,6 +656,13 @@ async function initSchema(database: SQLite.SQLiteDatabase) {
       default_sets INTEGER NOT NULL DEFAULT 3,
       FOREIGN KEY (template_id) REFERENCES templates(id) ON DELETE CASCADE,
       FOREIGN KEY (exercise_id) REFERENCES exercises(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS template_exercise_changes (
+      id TEXT PRIMARY KEY,
+      template_id TEXT NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+      action TEXT NOT NULL CHECK (action IN ('add', 'remove', 'defaults')),
+      revision TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS workouts (
@@ -690,6 +723,24 @@ async function initSchema(database: SQLite.SQLiteDatabase) {
   `);
 
   // Database indexes for performance
+  // Older builds retried all local template memberships on push. Carry their
+  // unsynced edits forward once before the first authoritative cloud pull.
+  const schema = await database.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+  if (schema?.user_version === 0) {
+    await database.execAsync(`
+      INSERT OR IGNORE INTO template_exercise_changes(id, template_id, action, revision)
+      SELECT id, template_id, 'add', '${LEGACY_TEMPLATE_REVISION}' FROM template_exercises;
+      PRAGMA user_version = 2;
+    `);
+  } else if (schema?.user_version === 1) {
+    // The first journal build gave migrated rows 32 hex digits. User edits use hyphenated UUIDs.
+    await database.execAsync(`
+      UPDATE template_exercise_changes SET revision = '${LEGACY_TEMPLATE_REVISION}'
+      WHERE action = 'add' AND length(revision) = 32 AND revision NOT GLOB '*[^0-9a-f]*';
+      PRAGMA user_version = 2;
+    `);
+  }
+
   await database.execAsync(`
     CREATE INDEX IF NOT EXISTS idx_workout_sets_workout_id ON workout_sets(workout_id);
     CREATE INDEX IF NOT EXISTS idx_workout_sets_exercise_id ON workout_sets(exercise_id);
@@ -722,6 +773,15 @@ async function initSchema(database: SQLite.SQLiteDatabase) {
   await database.runAsync('ALTER TABLE workout_sets ADD COLUMN programmed_order INTEGER').catch(() => {});
   await database.runAsync('CREATE INDEX IF NOT EXISTS workout_sets_workout_programmed_idx ON workout_sets(workout_id, programmed_order)').catch(() => {});
   await database.runAsync('ALTER TABLE workouts ADD COLUMN planned_exercise_ids TEXT').catch(() => {});
+  await database.runAsync('ALTER TABLE workouts ADD COLUMN is_initializing INTEGER NOT NULL DEFAULT 0').catch(() => {});
+  await database.runAsync('ALTER TABLE workouts ADD COLUMN rest_settings TEXT').catch(() => {});
+  try {
+    await database.execAsync('ALTER TABLE workout_sets ADD COLUMN rpe_previous_tag TEXT');
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes('duplicate column name:')) throw error;
+  }
+  // Only a never-published start can have this flag. Preserve all active workouts the lifter has seen.
+  await database.runAsync('DELETE FROM workouts WHERE is_initializing = 1');
 
   // Migration: rename workouts.notes → session_notes for clarity
   await database.runAsync('ALTER TABLE workouts RENAME COLUMN notes TO session_notes').catch(() => {});
@@ -759,6 +819,19 @@ async function initSchema(database: SQLite.SQLiteDatabase) {
       PRIMARY KEY (user_id, exercise_id)
     )
   `);
+
+  for (const definition of [
+    'default_rest_seconds INTEGER',
+    'form_notes_revision TEXT',
+    'machine_notes_revision TEXT',
+    'needs_sync_seed INTEGER NOT NULL DEFAULT 1',
+  ]) {
+    try {
+      await database.execAsync(`ALTER TABLE user_exercise_notes ADD COLUMN ${definition}`);
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('duplicate column name:')) throw error;
+    }
+  }
 
   // Migration (2026-04-26): remove AI-coach scratchpad notes — replaced by external agent knowledge.
   // See docs/superpowers/specs/2026-04-26-remove-mcp-coach-notes-design.md
@@ -805,11 +878,11 @@ export async function getUserExerciseNotes(exerciseId: string): Promise<Exercise
   const userId = await resolveUserId();
   return withDb('getUserExerciseNotes', async (database) => {
     const rows = await database.getAllAsync<ExerciseNotesRow>(
-      'SELECT exercise_id, form_notes, machine_notes FROM user_exercise_notes WHERE user_id = ? AND exercise_id = ?',
+      'SELECT exercise_id, form_notes, machine_notes, default_rest_seconds FROM user_exercise_notes WHERE user_id = ? AND exercise_id = ?',
       userId, exerciseId,
     );
     if (rows.length === 0) return null;
-    return { form_notes: rows[0].form_notes, machine_notes: rows[0].machine_notes };
+    return { form_notes: rows[0].form_notes, machine_notes: rows[0].machine_notes, default_rest_seconds: rows[0].default_rest_seconds };
   });
 }
 
@@ -819,12 +892,12 @@ export async function getUserExerciseNotesBatch(exerciseIds: string[]): Promise<
   return withDb('getUserExerciseNotesBatch', async (database) => {
     const placeholders = exerciseIds.map(() => '?').join(',');
     const rows = await database.getAllAsync<ExerciseNotesRow>(
-      `SELECT exercise_id, form_notes, machine_notes FROM user_exercise_notes WHERE user_id = ? AND exercise_id IN (${placeholders})`,
+      `SELECT exercise_id, form_notes, machine_notes, default_rest_seconds FROM user_exercise_notes WHERE user_id = ? AND exercise_id IN (${placeholders})`,
       userId, ...exerciseIds,
     );
     const map = new Map<string, ExerciseNotes>();
     for (const r of rows) {
-      map.set(r.exercise_id, { form_notes: r.form_notes, machine_notes: r.machine_notes });
+      map.set(r.exercise_id, { form_notes: r.form_notes, machine_notes: r.machine_notes, default_rest_seconds: r.default_rest_seconds });
     }
     return map;
   });
@@ -832,22 +905,40 @@ export async function getUserExerciseNotesBatch(exerciseIds: string[]): Promise<
 
 const VALID_NOTE_FIELDS = new Set(['form_notes', 'machine_notes'] as const);
 
+export async function saveExerciseRestDefault(exerciseId: string, seconds: number): Promise<void> {
+  if (!Number.isSafeInteger(seconds) || seconds < 15) throw new Error('Invalid exercise rest duration');
+  const userId = await resolveUserId();
+  const generation = getCurrentUserGeneration();
+  return withDb('saveExerciseRestDefault', database => runInTransaction(database, async () => {
+    if (generation !== getCurrentUserGeneration() || userId !== getCurrentUserId()) {
+      throw new Error('Account changed before saving the rest duration');
+    }
+    await database.runAsync(
+      `INSERT INTO user_exercise_notes (user_id, exercise_id, default_rest_seconds, needs_sync_seed)
+       VALUES (?, ?, ?, 0) ON CONFLICT(user_id, exercise_id) DO UPDATE SET
+       default_rest_seconds = excluded.default_rest_seconds`,
+      userId, exerciseId, seconds,
+    );
+  }));
+}
+
 export async function upsertExerciseNote(exerciseId: string, field: 'form_notes' | 'machine_notes', value: string | null): Promise<void> {
   if (!VALID_NOTE_FIELDS.has(field)) throw new Error(`Invalid note field: ${field}`);
   const userId = await resolveUserId();
-  const otherField = field === 'form_notes' ? 'machine_notes' : 'form_notes';
-  return withDb('upsertExerciseNote', async (database) => {
-    // The value MUST be bound into the VALUES tuple, not only into the DO UPDATE arm.
-    // On the first write for an exercise there is no conflict, so DO UPDATE never runs —
-    // binding only there inserted (user, exercise, NULL, NULL) and silently discarded the
-    // note. Every later write hit the conflict path and worked, which is why it went unseen.
+  const generation = getCurrentUserGeneration();
+  const revision = field === 'form_notes' ? 'form_notes_revision' : 'machine_notes_revision';
+  return withDb('upsertExerciseNote', database => runInTransaction(database, async () => {
+    if (generation !== getCurrentUserGeneration() || userId !== getCurrentUserId()) {
+      throw new Error('Account changed before saving the exercise note');
+    }
     await database.runAsync(
-      `INSERT INTO user_exercise_notes (user_id, exercise_id, ${field}, ${otherField})
-       VALUES (?, ?, ?, NULL)
-       ON CONFLICT(user_id, exercise_id) DO UPDATE SET ${field} = excluded.${field}`,
-      userId, exerciseId, value,
+      `INSERT INTO user_exercise_notes (user_id, exercise_id, ${field}, ${revision}, needs_sync_seed)
+       VALUES (?, ?, ?, ?, 0)
+       ON CONFLICT(user_id, exercise_id) DO UPDATE SET
+         ${field} = excluded.${field}, ${revision} = excluded.${revision}`,
+      userId, exerciseId, value, uuid(),
     );
-  });
+  }));
 }
 
 export function updateExerciseFormNotes(exerciseId: string, formNotes: string | null): Promise<void> {
@@ -906,6 +997,10 @@ export function updateTemplate(id: string, name: string): Promise<void> {
 export function deleteTemplate(id: string): Promise<void> {
   return withDb('deleteTemplate', async (database) => {
     await runInTransaction(database, async () => {
+      await database.runAsync(
+        'INSERT OR IGNORE INTO template_deletions (id) SELECT id FROM templates WHERE id = ?',
+        id,
+      );
       await database.runAsync('DELETE FROM template_exercises WHERE template_id = ?', id);
       // workouts.template_id references templates(id) with no ON DELETE clause, and
       // foreign_keys = ON, so deleting a template that has ANY workout history raised
@@ -963,76 +1058,105 @@ export function getTemplateExerciseCountsBatch(templateIds: string[]): Promise<M
 
 export function addExerciseToTemplate(templateId: string, exerciseId: string, defaults?: { sets?: number; warmup_sets?: number; rest_seconds?: number }): Promise<TemplateExercise> {
   return withDb('addExerciseToTemplate', async (database) => {
-    const id = uuid();
-    const existing = await database.getAllAsync<MaxOrderRow>('SELECT MAX(sort_order) as max_order FROM template_exercises WHERE template_id = ?', templateId);
-    const order = (existing[0]?.max_order ?? -1) + 1;
-    const restSec = defaults?.rest_seconds ?? 150;
-    const warmupSets = defaults?.warmup_sets ?? 0;
-    await database.runAsync(
-      'INSERT INTO template_exercises (id, template_id, exercise_id, sort_order, default_sets, warmup_sets, rest_seconds) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      id, templateId, exerciseId, order, defaults?.sets ?? 3, warmupSets, restSec,
-    );
-    return { id, template_id: templateId, exercise_id: exerciseId, order, default_sets: defaults?.sets ?? 3, warmup_sets: warmupSets, rest_seconds: restSec };
+    return runInTransaction(database, async () => {
+      const id = uuid();
+      const existing = await database.getAllAsync<MaxOrderRow>('SELECT MAX(sort_order) as max_order FROM template_exercises WHERE template_id = ?', templateId);
+      const order = (existing[0]?.max_order ?? -1) + 1;
+      const restSec = defaults?.rest_seconds ?? 150;
+      const warmupSets = defaults?.warmup_sets ?? 0;
+      await database.runAsync(
+        'INSERT INTO template_exercises (id, template_id, exercise_id, sort_order, default_sets, warmup_sets, rest_seconds) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        id, templateId, exerciseId, order, defaults?.sets ?? 3, warmupSets, restSec,
+      );
+      await database.runAsync(
+        "INSERT INTO template_exercise_changes (id, template_id, action, revision) VALUES (?, ?, 'add', ?)",
+        id, templateId, uuid(),
+      );
+      return { id, template_id: templateId, exercise_id: exerciseId, order, default_sets: defaults?.sets ?? 3, warmup_sets: warmupSets, rest_seconds: restSec };
+    });
   });
 }
 
 export function removeExerciseFromTemplate(id: string): Promise<void> {
   return withDb('removeExerciseFromTemplate', async (database) => {
-    // Get template_id before deleting so we can re-compact sort_order
-    const row = await database.getFirstAsync<{ template_id: string }>(
-      'SELECT template_id FROM template_exercises WHERE id = ?', id
-    );
-    if (row) {
-      // Delete + re-compact in a single transaction for atomicity
-      await runInTransaction(database, async () => {
-        await database.runAsync('DELETE FROM template_exercises WHERE id = ?', id);
-        const remaining = await database.getAllAsync<{ id: string }>(
-          'SELECT id FROM template_exercises WHERE template_id = ? ORDER BY sort_order', row.template_id
-        );
-        for (let i = 0; i < remaining.length; i++) {
-          await database.runAsync(
-            'UPDATE template_exercises SET sort_order = ? WHERE id = ?', i, remaining[i].id
-          );
-        }
-      });
-    } else {
-      await database.runAsync('DELETE FROM template_exercises WHERE id = ?', id);
-    }
-  });
-}
-
-/** Batch-update sort_order for template exercises. Takes junction-table row IDs (template_exercises.id), not exercise IDs.
- *  Single CASE WHEN UPDATE — was N sequential UPDATEs. Templates rarely have >20 exercises so chunking is not needed,
- *  but applied defensively for parity with stampExerciseOrder. */
-export function updateTemplateExerciseOrder(templateId: string, orderedIds: string[]): Promise<void> {
-  return withDb('updateTemplateExerciseOrder', async (database) => {
-    if (orderedIds.length === 0) return;
-    const MAX_PER_CHUNK = 300;
     await runInTransaction(database, async () => {
-      for (let start = 0; start < orderedIds.length; start += MAX_PER_CHUNK) {
-        const chunk = orderedIds.slice(start, start + MAX_PER_CHUNK);
-        const whens = chunk.map(() => 'WHEN ? THEN ?').join(' ');
-        const placeholders = chunk.map(() => '?').join(',');
-        const binds: (string | number)[] = [];
-        for (let i = 0; i < chunk.length; i++) {
-          binds.push(chunk[i], start + i);
-        }
-        for (const id of chunk) {
-          binds.push(id);
-        }
-        binds.push(templateId);
-        await database.runAsync(
-          `UPDATE template_exercises SET sort_order = CASE id ${whens} END WHERE id IN (${placeholders}) AND template_id = ?`,
-          ...binds,
-        );
+      const row = await database.getFirstAsync<{ template_id: string }>(
+        'SELECT template_id FROM template_exercises WHERE id = ?', id,
+      );
+      if (!row) return;
+      // Keep the delete even if this was a pending add, since its request may be in flight.
+      await database.runAsync(
+        `INSERT INTO template_exercise_changes (id, template_id, action, revision) VALUES (?, ?, 'remove', ?)
+         ON CONFLICT(id) DO UPDATE SET action=excluded.action, revision=excluded.revision`,
+        id, row.template_id, uuid(),
+      );
+      await database.runAsync('DELETE FROM template_exercises WHERE id = ?', id);
+      const remaining = await database.getAllAsync<{ id: string }>(
+        'SELECT id FROM template_exercises WHERE template_id = ? ORDER BY sort_order', row.template_id,
+      );
+      for (let i = 0; i < remaining.length; i++) {
+        await database.runAsync('UPDATE template_exercises SET sort_order = ? WHERE id = ?', i, remaining[i].id);
       }
     });
   });
 }
 
+/** Store a reordered template and its sync revision inside the caller's transaction. */
+async function saveTemplateExerciseOrder(
+  database: SQLite.SQLiteDatabase,
+  templateId: string,
+  orderedIds: string[],
+): Promise<void> {
+  if (orderedIds.length === 0) return;
+  const rows = await database.getAllAsync<{ id: string }>(
+    'SELECT id FROM template_exercises WHERE template_id = ? ORDER BY sort_order, id',
+    templateId,
+  );
+  const existingIds = new Set(rows.map(row => row.id));
+  const requestedIds = new Set(orderedIds.filter(id => existingIds.has(id)));
+  // A workout plan or drag list may omit rows added since it loaded.
+  const finalOrder = [...requestedIds, ...rows.map(row => row.id).filter(id => !requestedIds.has(id))];
+  if (finalOrder.every((id, i) => id === rows[i].id)) return;
+
+  const MAX_PER_CHUNK = 300;
+  for (let start = 0; start < finalOrder.length; start += MAX_PER_CHUNK) {
+    const chunk = finalOrder.slice(start, start + MAX_PER_CHUNK);
+    const whens = chunk.map(() => 'WHEN ? THEN ?').join(' ');
+    const placeholders = chunk.map(() => '?').join(',');
+    const binds: (string | number)[] = [];
+    for (const [i, id] of chunk.entries()) binds.push(id, start + i);
+    binds.push(...chunk, templateId);
+    await database.runAsync(
+      `UPDATE template_exercises SET sort_order = CASE id ${whens} END WHERE id IN (${placeholders}) AND template_id = ?`,
+      ...binds,
+    );
+  }
+  await database.runAsync(
+    `INSERT INTO template_order_changes (template_id, revision)
+     VALUES (?, ?) ON CONFLICT(template_id) DO UPDATE SET revision=excluded.revision`,
+    templateId, uuid(),
+  );
+}
+
+/** Batch-update sort_order from template_exercises row IDs. */
+export function updateTemplateExerciseOrder(templateId: string, orderedIds: string[]): Promise<void> {
+  return withDb('updateTemplateExerciseOrder', database => runInTransaction(
+    database, () => saveTemplateExerciseOrder(database, templateId, orderedIds),
+  ));
+}
+
 /** Fields accepted by updateTemplateExerciseDefaults. Exported so callers can key off it
  *  instead of passing a bare string — an unrecognised key silently updates nothing. */
 export type TemplateExerciseDefaultsField = 'sets' | 'warmup_sets' | 'rest_seconds';
+
+async function markTemplateExerciseDefaultsChanged(database: SQLite.SQLiteDatabase, id: string): Promise<void> {
+  await database.runAsync(
+    `INSERT INTO template_exercise_changes (id, template_id, action, revision)
+     SELECT id, template_id, 'defaults', ? FROM template_exercises WHERE id = ?
+     ON CONFLICT(id) DO UPDATE SET revision=excluded.revision`,
+    uuid(), id,
+  );
+}
 
 export function updateTemplateExerciseDefaults(id: string, defaults: Partial<Record<TemplateExerciseDefaultsField, number>>): Promise<void> {
   return withDb('updateTemplateExerciseDefaults', async (database) => {
@@ -1043,28 +1167,44 @@ export function updateTemplateExerciseDefaults(id: string, defaults: Partial<Rec
     if (defaults.rest_seconds !== undefined) { parts.push('rest_seconds = ?'); values.push(defaults.rest_seconds); }
     if (parts.length === 0) return;
     values.push(id);
-    await database.runAsync(`UPDATE template_exercises SET ${parts.join(', ')} WHERE id = ?`, ...values);
+    await runInTransaction(database, async () => {
+      await database.runAsync(`UPDATE template_exercises SET ${parts.join(', ')} WHERE id = ?`, ...values);
+      await markTemplateExerciseDefaultsChanged(database, id);
+    });
   });
 }
 
 // ─── Workouts ───
 
-export function startWorkout(templateId: string | null, upcomingWorkoutId?: string | null): Promise<Workout> {
+export function startWorkout(templateId: string | null, upcomingWorkoutId?: string | null, initializing = false): Promise<Workout> {
   return withDb('startWorkout', async (database) => {
     const id = uuid();
     const now = new Date().toISOString();
     const userId = await resolveUserId();
     await database.runAsync(
-      'INSERT INTO workouts (id, user_id, template_id, upcoming_workout_id, started_at) VALUES (?, ?, ?, ?, ?)',
-      id, userId, templateId, upcomingWorkoutId ?? null, now,
+      'INSERT INTO workouts (id, user_id, template_id, upcoming_workout_id, started_at, is_initializing) VALUES (?, ?, ?, ?, ?, ?)',
+      id, userId, templateId, upcomingWorkoutId ?? null, now, initializing ? 1 : 0,
     );
     return { id, user_id: userId, template_id: templateId, upcoming_workout_id: upcomingWorkoutId ?? null, started_at: now, finished_at: null, coach_notes: null, exercise_coach_notes: null, session_notes: null, planned_exercise_ids: null };
   });
 }
 
+export function publishWorkoutStart(id: string, restSettings: Record<string, { seconds: number; enabled: boolean }>): Promise<void> {
+  return withDb('publishWorkoutStart', database => runInTransaction(database, async () => {
+    await database.runAsync('UPDATE workouts SET is_initializing=0, rest_settings=? WHERE id=?', JSON.stringify(restSettings), id);
+  }));
+}
+
+export function saveWorkoutRest(workoutId: string, exerciseId: string, seconds: number, enabled: boolean) {
+  return withDb('saveWorkoutRest', database => runInTransaction(database, async () => {
+    await database.runAsync(`UPDATE workouts SET rest_settings=json_set(COALESCE(rest_settings,'{}'), ?, json(?))
+      WHERE id=? AND finished_at IS NULL`, '$.' + JSON.stringify(exerciseId), JSON.stringify({ seconds, enabled }), workoutId);
+  }));
+}
+
 export function finishWorkout(id: string, sessionNotes?: string): Promise<void> {
   return withDb('finishWorkout', async (database) => {
-    await database.runAsync('UPDATE workouts SET finished_at = datetime(\'now\'), session_notes = ? WHERE id = ?', sessionNotes ?? null, id);
+    await database.runAsync('UPDATE workouts SET finished_at = ?, session_notes = ? WHERE id = ?', new Date().toISOString(), sessionNotes ?? null, id);
   });
 }
 
@@ -1080,18 +1220,30 @@ export function updateWorkoutCoachNotes(workoutId: string, coachNotes: string | 
   });
 }
 
-export function getWorkoutHistory(limit: number = 100): Promise<Workout[]> {
+export function getWorkoutHistory(limit = 100, before?: Pick<Workout, 'id' | 'started_at'>): Promise<Workout[]> {
   return withDb('getWorkoutHistory', (database) =>
     database.getAllAsync<WorkoutRow>(
-      `SELECT w.*, t.name as template_name FROM workouts w LEFT JOIN templates t ON w.template_id = t.id WHERE w.finished_at IS NOT NULL ORDER BY w.started_at DESC LIMIT ?`, limit
+      `SELECT w.*, t.name as template_name FROM workouts w LEFT JOIN templates t ON w.template_id = t.id
+       WHERE w.finished_at IS NOT NULL ${before ? 'AND (w.started_at, w.id) < (?, ?)' : ''}
+       ORDER BY w.started_at DESC, w.id DESC LIMIT ?`,
+      ...(before ? [before.started_at, before.id] : []), limit,
     )
   );
+}
+
+export function getFinishedWorkoutDates(): Promise<string[]> {
+  return withDb('getFinishedWorkoutDates', async database => {
+    const rows = await database.getAllAsync<{ started_at: string }>(
+      'SELECT started_at FROM workouts WHERE finished_at IS NOT NULL',
+    );
+    return rows.map(row => row.started_at);
+  });
 }
 
 export function getActiveWorkout(): Promise<Workout | null> {
   return withDb('getActiveWorkout', async (database) => {
     const rows = await database.getAllAsync<WorkoutRow>(
-      'SELECT w.*, t.name as template_name FROM workouts w LEFT JOIN templates t ON w.template_id = t.id WHERE w.finished_at IS NULL ORDER BY w.started_at DESC LIMIT 1'
+      'SELECT w.*, t.name as template_name FROM workouts w LEFT JOIN templates t ON w.template_id = t.id WHERE w.finished_at IS NULL AND w.is_initializing = 0 ORDER BY w.started_at DESC LIMIT 1'
     );
     return rows[0] ?? null;
   });
@@ -1131,6 +1283,20 @@ export function addWorkoutSet(set: Omit<WorkoutSet, 'id'>): Promise<WorkoutSet> 
   });
 }
 
+export function appendSetToBlock(workoutId: string, exerciseId: string): Promise<WorkoutSet | null> {
+  return withDb('appendSetToBlock', database => runInTransaction(database, async () => {
+    const row = await database.getFirstAsync<WorkoutSetRow>(
+      `INSERT INTO workout_sets (id,workout_id,exercise_id,set_number,exercise_order,programmed_order,tag)
+       SELECT ?, ws.workout_id, ws.exercise_id, MAX(ws.set_number) + 1, ws.exercise_order,
+              MAX(ws.programmed_order), 'working'
+       FROM workout_sets ws JOIN workouts w ON w.id=ws.workout_id
+       WHERE ws.workout_id=? AND ws.exercise_id=? AND w.finished_at IS NULL
+       GROUP BY ws.workout_id, ws.exercise_id
+       RETURNING *`, uuid(), workoutId, exerciseId);
+    return row ? mapWorkoutSetRow(row) : null;
+  }));
+}
+
 export function addWorkoutSetsBatch(sets: Omit<WorkoutSet, 'id'>[]): Promise<WorkoutSet[]> {
   if (sets.length === 0) return Promise.resolve([]);
   return withDb('addWorkoutSetsBatch', async (database) => {
@@ -1165,6 +1331,7 @@ export function updateWorkoutSet(id: string, updates: Partial<WorkoutSet>): Prom
     if (updates.weight !== undefined) { parts.push('weight = ?'); values.push(updates.weight); }
     if (updates.tag !== undefined) { parts.push('tag = ?'); values.push(updates.tag); }
     if (updates.rpe !== undefined) { parts.push('rpe = ?'); values.push(updates.rpe); }
+    if (updates.rpe_previous_tag !== undefined) { parts.push('rpe_previous_tag = ?'); values.push(updates.rpe_previous_tag); }
     if (updates.is_completed !== undefined) { parts.push('is_completed = ?'); values.push(updates.is_completed ? 1 : 0); }
     if (updates.notes !== undefined) { parts.push('notes = ?'); values.push(updates.notes); }
     if (updates.set_number !== undefined) { parts.push('set_number = ?'); values.push(updates.set_number); }
@@ -1174,7 +1341,9 @@ export function updateWorkoutSet(id: string, updates: Partial<WorkoutSet>): Prom
     if (updates.exercise_order !== undefined) { parts.push('exercise_order = ?'); values.push(updates.exercise_order); }
     if (parts.length === 0) return;
     values.push(id);
-    await database.runAsync(`UPDATE workout_sets SET ${parts.join(', ')} WHERE id = ?`, ...values);
+    await runInTransaction(database, async () => {
+      await database.runAsync(`UPDATE workout_sets SET ${parts.join(', ')} WHERE id = ?`, ...values);
+    });
   });
 }
 
@@ -1184,6 +1353,30 @@ export function deleteWorkoutSet(id: string): Promise<void> {
   });
 }
 
+export function deleteSetFromBlock(workoutId: string, exerciseId: string, setId: string): Promise<boolean> {
+  return withDb('deleteSetFromBlock', database => runInTransaction(database, async () => {
+    const sets = await database.getAllAsync<{ id: string; set_number: number }>(
+      `SELECT ws.id, ws.set_number FROM workout_sets ws JOIN workouts w ON w.id=ws.workout_id
+       WHERE workout_id=? AND exercise_id=? AND w.finished_at IS NULL ORDER BY set_number, ws.id`,
+      workoutId, exerciseId);
+    if (sets.length < 2 || !sets.some(set => set.id === setId)) return false;
+    await database.runAsync('DELETE FROM workout_sets WHERE id=?', setId);
+    const remaining = sets.filter(set => set.id !== setId);
+    for (const [i, set] of remaining.entries()) {
+      if (set.set_number !== i + 1) await database.runAsync('UPDATE workout_sets SET set_number=? WHERE id=?', i + 1, set.id);
+    }
+    return true;
+  }));
+}
+
+export function deleteExerciseBlock(workoutId: string, exerciseId: string) {
+  return withDb('deleteExerciseBlock', database => runInTransaction(database, async () => {
+    await database.runAsync(
+      `DELETE FROM workout_sets WHERE workout_id=? AND exercise_id=?
+       AND EXISTS (SELECT 1 FROM workouts WHERE id=? AND finished_at IS NULL)`, workoutId, exerciseId, workoutId);
+  }));
+}
+
 /** Stamp exercise_order on all sets for a finished workout based on block positions.
  *  Issues a single CASE WHEN UPDATE instead of N separate statements — meaningful
  *  on workout finish where 30-50 sets are common. SQLite parameter limit is 999;
@@ -1191,27 +1384,24 @@ export function deleteWorkoutSet(id: string): Promise<void> {
 export function stampExerciseOrder(workoutId: string, entries: Array<{ id: string; order: number }>): Promise<void> {
   return withDb('stampExerciseOrder', async (database) => {
     if (entries.length === 0) return;
-    // Each entry contributes 3 binds: WHEN ?, THEN ?, IN (..., ?, ...).
-    // SQLite's parameter limit is 999 — chunk defensively.
+    // Leave room under SQLite's host-parameter limit.
     const MAX_PER_CHUNK = 300;
     await runInTransaction(database, async () => {
       for (let i = 0; i < entries.length; i += MAX_PER_CHUNK) {
         const chunk = entries.slice(i, i + MAX_PER_CHUNK);
-        const whens = chunk.map(() => 'WHEN ? THEN ?').join(' ');
-        const placeholders = chunk.map(() => '?').join(',');
-        const binds: (string | number)[] = [];
-        for (const { id, order } of chunk) {
-          binds.push(id, order);
-        }
-        for (const { id } of chunk) {
-          binds.push(id);
-        }
-        // Scope to workoutId as defense in depth — a stray UUID collision
-        // can't update sets from a different workout.
-        binds.push(workoutId);
+        const pairs = chunk.map(() => '(?, ?)').join(', ');
+        // An append can commit just before a drag finishes. Stamp every set of the
+        // affected exercise, including rows the earlier UI snapshot didn't contain.
         await database.runAsync(
-          `UPDATE workout_sets SET exercise_order = CASE id ${whens} END WHERE id IN (${placeholders}) AND workout_id = ?`,
-          ...binds,
+          `WITH requested(id, position) AS (VALUES ${pairs}),
+                positions AS (
+                  SELECT s.exercise_id, MIN(r.position) AS position
+                  FROM requested r JOIN workout_sets s ON s.id = r.id
+                  WHERE s.workout_id = ? GROUP BY s.exercise_id
+                )
+           UPDATE workout_sets SET exercise_order = positions.position
+           FROM positions WHERE workout_sets.workout_id = ? AND workout_sets.exercise_id = positions.exercise_id`,
+          ...chunk.flatMap(({ id, order }) => [id, order]), workoutId, workoutId,
         );
       }
     });
@@ -1295,57 +1485,37 @@ export function applyWorkoutChangesToTemplate(plan: import('../utils/setDiff').T
         if (parts.length > 0) {
           values.push(change.templateExerciseId);
           await database.runAsync(`UPDATE template_exercises SET ${parts.join(', ')} WHERE id = ?`, ...values);
+          await markTemplateExerciseDefaultsChanged(database, change.templateExerciseId);
         }
       }
       if (plan.reorderedTemplateExerciseIds) {
-        // Fetch all template exercise IDs to avoid sort_order collisions
-        // with exercises that were removed mid-workout
-        const allRows = await database.getAllAsync<{ id: string }>(
-          'SELECT id FROM template_exercises WHERE template_id = ? ORDER BY sort_order',
-          plan.templateId,
-        );
-        const updatedSet = new Set(plan.reorderedTemplateExerciseIds);
-        // Exercises removed mid-workout are not deleted from template — they get
-        // appended to end of new order since they weren't in workoutExerciseIds.
-        // This is intentional: the user skipped them this session, not permanently.
-        const remainder = allRows.map(r => r.id).filter(id => !updatedSet.has(id));
-        const finalOrder = [...plan.reorderedTemplateExerciseIds, ...remainder];
-        if (finalOrder.length > 0) {
-          // Same CASE WHEN pattern as updateTemplateExerciseOrder, inlined here
-          // because we're already inside a transaction (nested withTransactionAsync
-          // is not supported on a single SQLite connection).
-          const MAX_PER_CHUNK = 300;
-          for (let start = 0; start < finalOrder.length; start += MAX_PER_CHUNK) {
-            const chunk = finalOrder.slice(start, start + MAX_PER_CHUNK);
-            const whens = chunk.map(() => 'WHEN ? THEN ?').join(' ');
-            const placeholders = chunk.map(() => '?').join(',');
-            const binds: (string | number)[] = [];
-            for (let i = 0; i < chunk.length; i++) {
-              binds.push(chunk[i], start + i);
-            }
-            for (const id of chunk) binds.push(id);
-            binds.push(plan.templateId);
-            await database.runAsync(
-              `UPDATE template_exercises SET sort_order = CASE id ${whens} END WHERE id IN (${placeholders}) AND template_id = ?`,
-              ...binds,
-            );
-          }
-        }
+        await saveTemplateExerciseOrder(database, plan.templateId, plan.reorderedTemplateExerciseIds);
       }
     });
   });
 }
 
-export function getExerciseHistory(exerciseId: string, limit = 5): Promise<{ workout: Workout; sets: WorkoutSet[] }[]> {
+export function getExerciseHistory(
+  exerciseId: string,
+  limit = 5,
+  { requireLoadedWorkingSet = false, includeZeroLoad = false, includeDrop = false, maxReps, since, until }: { requireLoadedWorkingSet?: boolean; includeZeroLoad?: boolean; includeDrop?: boolean; maxReps?: number; since?: string; until?: string } = {},
+): Promise<{ workout: Workout; sets: WorkoutSet[] }[]> {
   return withDb('getExerciseHistory', async (database) => {
-    // Get workout IDs first (needed for LIMIT on workouts, not sets)
+    // Choose eligible workouts before applying the session limit. Keep the
+    // previous-set lookup's broader selection unless the chart opts in.
+    const loadedWorkingSetFilter = requireLoadedWorkingSet
+      ? `AND ${includeDrop ? "ws.tag != 'warmup'" : "ws.tag IN ('working', 'failure')"} AND ws.weight ${includeZeroLoad ? '>=' : '>'} 0 AND ws.reps > 0 ${maxReps != null ? 'AND ws.reps <= ?' : ''} AND julianday(w.started_at) IS NOT NULL`
+      : '';
+    const dateFilter = `${since ? ' AND julianday(w.started_at) >= julianday(?)' : ''}${until ? ' AND julianday(w.started_at) <= julianday(?)' : ''}`;
+    const workoutOrder = requireLoadedWorkingSet ? 'julianday(w.started_at)' : 'w.started_at';
     const workoutIds = await database.getAllAsync<WorkoutIdRow>(
       `SELECT DISTINCT w.id FROM workouts w
        INNER JOIN workout_sets ws ON ws.workout_id = w.id
        WHERE ws.exercise_id = ? AND w.finished_at IS NOT NULL AND ws.is_completed = 1
-       ORDER BY w.started_at DESC
+       ${loadedWorkingSetFilter}${dateFilter}
+       ORDER BY ${workoutOrder} DESC, w.id
        LIMIT ?`,
-      exerciseId, limit,
+      exerciseId, ...(maxReps != null && requireLoadedWorkingSet ? [maxReps] : []), ...(since ? [since] : []), ...(until ? [until] : []), limit,
     );
 
     if (workoutIds.length === 0) return [];
@@ -1432,11 +1602,12 @@ export function getPRsThisWeek(): Promise<number> {
 
     // Get this week's sets
     const weekSets = await database.getAllAsync<PRSetRow>(
-      `SELECT ws.exercise_id, ws.weight, ws.reps, ws.rpe
+      `SELECT ws.exercise_id, ws.weight, ws.reps, CASE WHEN ws.tag='failure' THEN 10 ELSE ws.rpe END AS rpe
        FROM workout_sets ws
        JOIN workouts w ON ws.workout_id = w.id
        WHERE w.finished_at IS NOT NULL
          AND w.started_at >= ?
+         AND ws.tag != 'warmup'
          AND ws.is_completed = 1
          AND ws.weight IS NOT NULL
          AND ws.reps IS NOT NULL`,
@@ -1450,11 +1621,12 @@ export function getPRsThisWeek(): Promise<number> {
     // Get all prior sets in a single query (only for exercises that have sets this week)
     const placeholders = exerciseIds.map(() => '?').join(',');
     const priorSets = await database.getAllAsync<PRSetRow>(
-      `SELECT ws.exercise_id, ws.weight, ws.reps, ws.rpe
+      `SELECT ws.exercise_id, ws.weight, ws.reps, CASE WHEN ws.tag='failure' THEN 10 ELSE ws.rpe END AS rpe
        FROM workout_sets ws
        JOIN workouts w ON ws.workout_id = w.id
        WHERE w.finished_at IS NOT NULL
          AND w.started_at < ?
+         AND ws.tag != 'warmup'
          AND ws.exercise_id IN (${placeholders})
          AND ws.is_completed = 1
          AND ws.weight IS NOT NULL
@@ -1567,7 +1739,9 @@ export function getUpcomingWorkoutForToday(): Promise<{
     const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
     const workouts = await database.getAllAsync<UpcomingWorkoutRow>(
-      'SELECT * FROM upcoming_workouts WHERE date = ? ORDER BY created_at DESC LIMIT 1',
+      `SELECT * FROM upcoming_workouts WHERE date = ?
+       AND NOT EXISTS (SELECT 1 FROM workouts WHERE upcoming_workout_id = upcoming_workouts.id AND finished_at IS NOT NULL)
+       ORDER BY created_at DESC LIMIT 1`,
       today,
     );
     if (workouts.length === 0) return null;
@@ -1626,11 +1800,12 @@ export function getLastPerformedByTemplate(templateIds: string[]): Promise<Recor
 export function getBestE1RM(exerciseId: string): Promise<number | null> {
   return withDb('getBestE1RM', async (database) => {
     const rows = await database.getAllAsync<PRSetRow>(
-      `SELECT ws.exercise_id, ws.weight, ws.reps, ws.rpe
+      `SELECT ws.exercise_id, ws.weight, ws.reps, CASE WHEN ws.tag='failure' THEN 10 ELSE ws.rpe END AS rpe
        FROM workout_sets ws
        JOIN workouts w ON ws.workout_id = w.id
        WHERE w.finished_at IS NOT NULL
          AND ws.exercise_id = ?
+         AND ws.tag != 'warmup'
          AND ws.is_completed = 1
          AND ws.weight IS NOT NULL AND ws.weight > 0
          AND ws.reps IS NOT NULL AND ws.reps > 0`,
@@ -1678,11 +1853,12 @@ export interface E1RMSummary {
 export function getE1RMSummary(exerciseId: string): Promise<E1RMSummary | null> {
   return withDb('getE1RMSummary', async (database) => {
     const rows = await database.getAllAsync<PRSetWithDateRow>(
-      `SELECT ws.exercise_id, ws.weight, ws.reps, ws.rpe, w.finished_at
+      `SELECT ws.exercise_id, ws.weight, ws.reps, CASE WHEN ws.tag='failure' THEN 10 ELSE ws.rpe END AS rpe, w.finished_at
        FROM workout_sets ws
        JOIN workouts w ON ws.workout_id = w.id
        WHERE w.finished_at IS NOT NULL
          AND ws.exercise_id = ?
+         AND ws.tag != 'warmup'
          AND ws.is_completed = 1
          AND ws.weight IS NOT NULL AND ws.weight > 0
          AND ws.reps IS NOT NULL AND ws.reps > 0`,
@@ -1717,8 +1893,15 @@ export function getE1RMSummary(exerciseId: string): Promise<E1RMSummary | null> 
 
 // ─── Clear Upcoming Workout ───
 
-export function clearLocalUpcomingWorkout(): Promise<void> {
+export function clearLocalUpcomingWorkout(id?: string): Promise<void> {
   return withDb('clearLocalUpcomingWorkout', async (database) => {
+    if (id) {
+      // Child tables cascade. A newer plan may already have arrived from the coach.
+      await runInTransaction(database, async () => {
+        await database.runAsync('DELETE FROM upcoming_workouts WHERE id = ?', id);
+      });
+      return;
+    }
     await runInTransaction(database, async () => {
       await database.runAsync('DELETE FROM upcoming_workout_sets');
       await database.runAsync('DELETE FROM upcoming_workout_exercises');
@@ -1736,7 +1919,10 @@ export function clearAllLocalData(): Promise<void> {
     await database.runAsync('DELETE FROM upcoming_workouts');
     await database.runAsync('DELETE FROM workout_sets');
     await database.runAsync('DELETE FROM workouts');
+    await database.runAsync('DELETE FROM template_exercise_changes');
+    await database.runAsync('DELETE FROM template_order_changes');
     await database.runAsync('DELETE FROM template_exercises');
+    await database.runAsync('DELETE FROM template_deletions');
     await database.runAsync('DELETE FROM templates');
     await database.runAsync('DELETE FROM user_exercise_notes');
     await database.runAsync('DELETE FROM exercises');

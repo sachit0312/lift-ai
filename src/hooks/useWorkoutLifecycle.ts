@@ -1,20 +1,18 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { Vibration, Alert } from 'react-native';
+import { Vibration, Alert, AppState } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import * as Sentry from '@sentry/react-native';
 import type { LocalSet, ExerciseBlock } from '../types/workout';
 import { getExerciseHistoryData } from '../utils/exerciseHistory';
+import { recomputeSessionBestE1RM } from '../utils/bestE1RM';
 import type {
   Template,
   TemplateExercise,
   Workout,
   WorkoutSet,
   Exercise,
-  SetTag,
-  ExerciseType,
-  UpcomingWorkoutExercise,
-  UpcomingWorkoutSet,
 } from '../types/database';
+import { descriptionWithEquipment, exerciseTypeForEquipment, getExerciseEquipment, type EquipmentType } from '../utils/exerciseEquipment';
 import { REST_SECONDS, DEFAULT_REST_SECONDS } from '../constants/exercise';
 import { withTimeout } from '../utils/withTimeout';
 import { computeSetDiffs, buildTemplateUpdatePlan } from '../utils/setDiff';
@@ -29,8 +27,9 @@ import {
 } from '../services/sync';
 import {
   requestNotificationPermissions,
-  startWorkoutActivity,
   stopWorkoutActivity,
+  scheduleRestNotification,
+  restoreRestSessionId,
 } from '../services/liveActivity';
 import {
   getUpcomingWorkoutForToday,
@@ -39,10 +38,11 @@ import {
   getTemplateExercises,
   getActiveWorkout,
   startWorkout,
+  publishWorkoutStart,
+  safeJsonParse,
   finishWorkout,
   addWorkoutSet,
   getWorkoutSets,
-  updateWorkoutSet,
   deleteWorkout,
   getAllExercises,
   createExercise,
@@ -64,6 +64,12 @@ import {
 
 const BACKGROUND_PULL_TIMEOUT_MS = 15000;
 
+function initialRestSettings(blocks: ExerciseBlock[]) {
+  return Object.fromEntries(blocks.map(block => [
+    block.exercise.id, { seconds: block.restSeconds, enabled: block.restEnabled },
+  ]));
+}
+
 // ─── Types ───
 
 export interface UseWorkoutLifecycleOptions {
@@ -75,14 +81,16 @@ export interface UseWorkoutLifecycleOptions {
   currentBestE1RMRef: React.MutableRefObject<Map<string, number | undefined>>;
   prSetIdsRef: React.MutableRefObject<Set<string>>;
   lastActiveBlockRef: React.MutableRefObject<number>;
-  syncWidgetState: (blocks?: ExerciseBlock[], isResting?: boolean, restEnd?: number) => void;
+  syncWidgetState: (blocks?: ExerciseBlock[], isResting?: boolean, restEnd?: number, restingExerciseId?: string, restTotalSeconds?: number) => void;
   dismissRest: () => void;
+  restoreRestTimer?: (workoutId: string, exerciseIds: string[]) => { endTime: number; exerciseId: string; totalSeconds: number; sessionId: string } | null;
   debouncedSaveNotes: (exerciseId: string, notes: string) => void;
   flushPendingNotes: () => Promise<void>;
   clearPendingNotes: () => void;
-  flushPendingSetWrites: () => void;
+  flushPendingSetWrites: () => void | Promise<void>;
+  changingBlocks?: React.RefObject<number>;
   clearPendingSetWrites: () => void;
-  startWorkoutActivity: (exerciseName: string, subtitle: string) => void;
+  startWorkoutActivity: (exerciseName: string, subtitle: string) => void | Promise<void>;
 }
 
 export interface UseWorkoutLifecycleReturn {
@@ -92,8 +100,6 @@ export interface UseWorkoutLifecycleReturn {
   templates: Template[];
   startingTemplateId: string | null;
   upcomingWorkout: Awaited<ReturnType<typeof getUpcomingWorkoutForToday>>;
-  upcomingTargets: (UpcomingWorkoutExercise & { exercise: Exercise; sets: UpcomingWorkoutSet[] })[] | null;
-  upcomingTargetsRef: React.MutableRefObject<(UpcomingWorkoutExercise & { exercise: Exercise; sets: UpcomingWorkoutSet[] })[] | null>;
   showFinishModal: boolean;
   setShowFinishModal: React.Dispatch<React.SetStateAction<boolean>>;
   showSummary: boolean;
@@ -115,8 +121,8 @@ export interface UseWorkoutLifecycleReturn {
   setShowCreateInWorkout: React.Dispatch<React.SetStateAction<boolean>>;
   newExName: string;
   setNewExName: React.Dispatch<React.SetStateAction<string>>;
-  newExType: ExerciseType;
-  setNewExType: React.Dispatch<React.SetStateAction<ExerciseType>>;
+  newExType: EquipmentType;
+  setNewExType: (equipment: EquipmentType) => void;
   newExMuscles: string[];
   setNewExMuscles: React.Dispatch<React.SetStateAction<string[]>>;
   newExDescription: string;
@@ -156,6 +162,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     lastActiveBlockRef,
     syncWidgetState,
     dismissRest,
+    restoreRestTimer = () => null,
     debouncedSaveNotes,
     flushPendingNotes,
     clearPendingNotes,
@@ -171,7 +178,6 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
   const [templates, setTemplates] = useState<Template[]>([]);
   const [startingTemplateId, setStartingTemplateId] = useState<string | null>(null);
   const [upcomingWorkout, setUpcomingWorkout] = useState<Awaited<ReturnType<typeof getUpcomingWorkoutForToday>>>(null);
-  const [upcomingTargets, setUpcomingTargets] = useState<(UpcomingWorkoutExercise & { exercise: Exercise; sets: UpcomingWorkoutSet[] })[] | null>(null);
   const [showFinishModal, setShowFinishModal] = useState(false);
   const [showSummary, setShowSummary] = useState(false);
   const [summaryStats, setSummaryStats] = useState({ exercises: 0, sets: 0, duration: '' });
@@ -187,7 +193,8 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
   const [exerciseSearch, setExerciseSearch] = useState('');
   const [showCreateInWorkout, setShowCreateInWorkout] = useState(false);
   const [newExName, setNewExName] = useState('');
-  const [newExType, setNewExType] = useState<ExerciseType>('weighted');
+  const [equipmentChoice, setNewExType] = useState<EquipmentType | null>(null);
+  const newExType = equipmentChoice ?? getExerciseEquipment({ name: newExName, type: 'weighted', description: '' });
   const [newExMuscles, setNewExMuscles] = useState<string[]>([]);
   const [newExDescription, setNewExDescription] = useState('');
   const [newExValidation, setNewExValidation] = useState('');
@@ -195,10 +202,11 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
 
   // ─── Refs ───
   const hasLoadedOnce = useRef(false);
-  const historyPulledRef = useRef<Promise<void>>(Promise.resolve());
+  const startingRef = useRef(false);
+  const addingExerciseRef = useRef(false);
+  const creatingExerciseRef = useRef(false);
+  const pendingCreatedExerciseRef = useRef<Exercise | null>(null);
   const sessionNotesDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const upcomingTargetsRef = useRef<typeof upcomingTargets>(null);
-  upcomingTargetsRef.current = upcomingTargets;
   // Mirror workoutNotes state so confirmFinish always reads the latest value
   // regardless of React's async state batching (same pattern as blocksRef).
   const workoutNotesRef = useRef('');
@@ -214,32 +222,30 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
    *  of treating the resulting empty block list as a legitimately empty workout. */
   const loadFailedRef = useRef(false);
 
+  useEffect(() => () => { cancelGenerationRef.current += 1; }, []);
+
   // ─── Helpers ───
 
   async function buildExerciseBlock(
     workoutId: string,
     exercise: Exercise,
-    setCount: number,
-    restSec?: number,
-    tagOverrides?: SetTag[],
-    programmedOrder?: number | null,
+    setPlans: Pick<WorkoutSet, 'tag' | 'target_weight' | 'target_reps' | 'target_rpe'>[],
+    restSec: number,
+    programmedOrder: number,
   ): Promise<ExerciseBlock> {
-    const tags: SetTag[] = Array.from({ length: setCount }, (_, i) => tagOverrides?.[i] ?? 'working');
-    const oneIndexed = programmedOrder != null ? programmedOrder + 1 : null;
-    const exerciseOrderValue = oneIndexed ?? 0;
-    const programmedOrderValue = oneIndexed;
-    const setsToInsert = tags.map((tag, i) => ({
+    const oneIndexed = programmedOrder + 1;
+    const setsToInsert = setPlans.map((plan, i) => ({
+      ...plan,
       workout_id: workoutId,
       exercise_id: exercise.id,
       set_number: i + 1,
       reps: null,
       weight: null,
-      tag,
       rpe: null,
       is_completed: false,
       notes: null,
-      exercise_order: exerciseOrderValue,
-      programmed_order: programmedOrderValue,
+      exercise_order: oneIndexed,
+      programmed_order: oneIndexed,
     }));
     const [{ previousSets, lastTime }, bestE1RMRaw, inserted, userNotes] = await Promise.all([
       getExerciseHistoryData(exercise.id),
@@ -250,20 +256,22 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     const bestE1RM = bestE1RMRaw ?? undefined;
     originalBestE1RMRef.current.set(exercise.id, bestE1RM);
     currentBestE1RMRef.current.set(exercise.id, bestE1RM);
-    const sets: LocalSet[] = inserted.map((ws, i) => ({
+    const sets: LocalSet[] = inserted.map(ws => ({
       id: ws.id,
       exercise_id: exercise.id,
-      set_number: i + 1,
+      set_number: ws.set_number,
       weight: '',
       reps: '',
       rpe: '',
-      tag: tags[i],
+      tag: ws.tag,
       is_completed: false,
-      previous: previousSets[i] ?? null,
-      exercise_order: exerciseOrderValue,
+      target_weight: ws.target_weight,
+      target_reps: ws.target_reps,
+      target_rpe: ws.target_rpe,
+      exercise_order: oneIndexed,
     }));
     const stickyNotes = userNotes?.machine_notes ?? '';
-    return { exercise, sets, lastTime, machineNotesExpanded: stickyNotes.length > 0, machineNotes: stickyNotes, restSeconds: restSec ?? REST_SECONDS[exercise.training_goal] ?? DEFAULT_REST_SECONDS, restEnabled: true, bestE1RM };
+    return { exercise, sets, previousSets, lastTime, machineNotesExpanded: false, machineNotes: stickyNotes, restSeconds: userNotes?.default_rest_seconds ?? restSec ?? REST_SECONDS[exercise.training_goal] ?? DEFAULT_REST_SECONDS, restEnabled: true, bestE1RM };
   }
 
   function activateWorkout(workout: Workout, blocks: ExerciseBlock[], name: string | null = null) {
@@ -294,10 +302,13 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
   );
 
   async function loadState() {
+    if (startingRef.current || finishingRef.current) return;
+    const generation = cancelGenerationRef.current;
     if (!hasLoadedOnce.current) setLoading(true);
     let active: Workout | null = null;
     try {
       active = await getActiveWorkout();
+      if (generation !== cancelGenerationRef.current || startingRef.current || finishingRef.current) return;
       setActiveWorkout(active);
       const prevWorkoutId = workoutRef.current?.id;
       workoutRef.current = active;
@@ -342,7 +353,8 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
         hasLoadedOnce.current = true;
         setLoading(false);
 
-        loadUpcomingWorkoutInBackground();
+        setUpcomingWorkout(await getUpcomingWorkoutForToday());
+        loadUpcomingWorkoutInBackground().catch(e => Sentry.captureException(e));
       }
     } catch (e: unknown) {
       if (__DEV__) console.error('Failed to load workout state', e);
@@ -362,48 +374,38 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
   }
 
   async function loadUpcomingWorkoutInBackground() {
-    // Run all pulls sequentially so each can safely wrap its writes in a
-    // single SQLite transaction (no concurrent transactions allowed).
-    // historyPulledRef is the promise the start handlers await before they
-    // begin building blocks; chain it through the full sequence so a start
-    // tap waits until ALL pulls are quiet.
-    historyPulledRef.current = (async () => {
-      try {
-        await withTimeout(pullExercisesAndTemplates(), BACKGROUND_PULL_TIMEOUT_MS, 'timeout');
-        const t = await getAllTemplates();
-        setTemplates(t);
-      } catch (e: unknown) {
-        if (__DEV__) console.error('pullExercisesAndTemplates failed or timed out', e);
-        Sentry.captureException(e);
-      }
-
-      try {
-        await withTimeout(pullWorkoutHistory(), BACKGROUND_PULL_TIMEOUT_MS, 'timeout');
-      } catch (e) {
-        if (__DEV__) console.error('pullWorkoutHistory failed or timed out', e);
-        Sentry.captureException(e);
-      }
-
-      try {
-        await withTimeout(pullUpcomingWorkout(), BACKGROUND_PULL_TIMEOUT_MS, 'timeout');
-      } catch (e: unknown) {
-        if (__DEV__) console.error('pullUpcomingWorkout failed or timed out', e);
-        Sentry.captureException(e);
-      }
-    })();
-
-    await historyPulledRef.current;
-
+    // Refresh the idle screen while the locally cached plan remains usable offline.
+    try {
+      await withTimeout(pullExercisesAndTemplates(), BACKGROUND_PULL_TIMEOUT_MS, 'timeout');
+      setTemplates(await getAllTemplates());
+    } catch (e) {
+      Sentry.captureException(e);
+    }
+    try {
+      await withTimeout(pullUpcomingWorkout(), BACKGROUND_PULL_TIMEOUT_MS, 'timeout');
+    } catch (e) {
+      Sentry.captureException(e);
+    }
     const upcoming = await getUpcomingWorkoutForToday();
     setUpcomingWorkout(upcoming);
+    await withTimeout(pullWorkoutHistory(), BACKGROUND_PULL_TIMEOUT_MS, 'timeout');
   }
 
   async function loadActiveWorkout(workout: Workout) {
     const sets = await getWorkoutSets(workout.id);
+    let exerciseCoachNotes: Record<string, unknown> | null = null;
+    if (workout.exercise_coach_notes) {
+      try {
+        exerciseCoachNotes = JSON.parse(workout.exercise_coach_notes);
+      } catch (e) {
+        Sentry.captureException(e);
+      }
+    }
     const exerciseOrder: string[] = [];
     const exerciseMap: Record<string, WorkoutSet[]> = {};
 
     for (const s of sets) {
+      if (s.programmed_order != null && s.exercise_order === 0 && !s.is_completed && s.reps === 0 && s.weight === 0) continue;
       if (!exerciseMap[s.exercise_id]) {
         exerciseMap[s.exercise_id] = [];
         exerciseOrder.push(s.exercise_id);
@@ -432,23 +434,29 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       originalBestE1RMRef.current.set(exId, bestE1RM);
       currentBestE1RMRef.current.set(exId, bestE1RM);
       const restoredNotes = notesMap.get(exId)?.machine_notes ?? '';
+      const coachTip = exerciseCoachNotes?.[exId];
 
       blocks.push({
         exercise,
-        sets: wSets.map((s, idx) => ({
+        sets: wSets.map(s => ({
           id: s.id,
           exercise_id: s.exercise_id,
           set_number: s.set_number,
-          weight: s.weight != null && s.weight > 0 ? String(s.weight) : '',
+          weight: s.weight != null ? String(s.weight) : '',
           reps: s.reps != null ? String(s.reps) : '',
           rpe: s.rpe != null ? String(s.rpe) : '',
           tag: s.tag,
+          rpePreviousTag: s.rpe_previous_tag ?? undefined,
           is_completed: s.is_completed,
-          previous: previousSets[idx] ?? null,
+          target_weight: s.target_weight,
+          target_reps: s.target_reps,
+          target_rpe: s.target_rpe,
           exercise_order: s.exercise_order ?? 0,
         })),
+        previousSets,
+        coachTip: typeof coachTip === 'string' ? coachTip : null,
         lastTime,
-        machineNotesExpanded: restoredNotes.length > 0,
+        machineNotesExpanded: false,
         machineNotes: restoredNotes,
         restSeconds: REST_SECONDS[exercise.training_goal] ?? DEFAULT_REST_SECONDS,
         restEnabled: true,
@@ -465,6 +473,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
           if (te) {
             block.originalWarmupSets = te.warmup_sets;
             block.originalWorkingSets = te.default_sets;
+            block.restSeconds = te.rest_seconds ?? block.restSeconds;
           }
         }
       } catch (e) {
@@ -477,12 +486,12 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       try {
         const upcoming = await getUpcomingWorkoutById(workout.upcoming_workout_id);
         if (upcoming) {
-          setUpcomingTargets(upcoming.exercises);
           for (const block of blocks) {
             const upEx = upcoming.exercises.find(e => e.exercise_id === block.exercise.id);
             if (upEx?.rest_seconds) {
               block.restSeconds = upEx.rest_seconds;
             }
+            block.coachTip ??= upEx?.notes;
           }
         }
       } catch (e) {
@@ -491,26 +500,50 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       }
     }
 
+    const settings = workout.rest_settings
+      ? safeJsonParse<Record<string, { seconds: number; enabled: boolean }>>(workout.rest_settings, {})
+      : {};
+    for (const block of blocks) {
+      const rest = settings?.[block.exercise.id];
+      block.restSeconds = rest && Number.isFinite(rest.seconds) && rest.seconds > 0
+        ? rest.seconds
+        : notesMap.get(block.exercise.id)?.default_rest_seconds ?? block.restSeconds;
+      const best = recomputeSessionBestE1RM(block.sets, block.bestE1RM);
+      block.bestE1RM = best;
+      currentBestE1RMRef.current.set(block.exercise.id, best);
+    }
     setExerciseBlocks(blocks);
     setWorkoutNotes(workout.session_notes ?? '');
 
+    const restoredRest = restoreRestTimer(workout.id, blocks.map(b => b.exercise.id));
     const firstIncomplete = blocks.find(b => b.sets.some(s => !s.is_completed));
-    if (firstIncomplete) {
-      const setIdx = firstIncomplete.sets.findIndex(s => !s.is_completed);
-      const setNum = setIdx >= 0 ? firstIncomplete.sets[setIdx].set_number : 1;
-      startWorkoutActivityProp(firstIncomplete.exercise.name, `Set ${setNum}/${firstIncomplete.sets.length}`);
+    const activityBlock = firstIncomplete ?? blocks[blocks.length - 1];
+    if (activityBlock) {
+      const setIdx = activityBlock.sets.findIndex(s => !s.is_completed);
+      const setNum = setIdx >= 0 ? activityBlock.sets[setIdx].set_number : activityBlock.sets.length;
+      await startWorkoutActivityProp(activityBlock.exercise.name, `Set ${setNum}/${activityBlock.sets.length}`);
     }
-    syncWidgetState(blocks, false, 0);
+    if (restoredRest && restoredRest.endTime > Date.now()) {
+      restoreRestSessionId(restoredRest.sessionId);
+      scheduleRestNotification(Math.max(1, Math.ceil((restoredRest.endTime - Date.now()) / 1000)));
+      syncWidgetState(blocks, true, restoredRest.endTime, restoredRest.exerciseId, restoredRest.totalSeconds);
+    } else {
+      if (restoredRest) dismissRest();
+      syncWidgetState(blocks, false, 0);
+    }
   }
 
   // ─── Start workout handlers ───
 
   async function handleStartFromTemplate(template: Template) {
+    if (startingRef.current || workoutRef.current) return;
+    startingRef.current = true;
+    let createdWorkout: Workout | undefined;
     const startGeneration = cancelGenerationRef.current;
     try {
       setStartingTemplateId(template.id);
-      await historyPulledRef.current;
-      const workout = await startWorkout(template.id);
+      const workout = await startWorkout(template.id, null, true);
+      createdWorkout = workout;
       const templateExercises = await getTemplateExercises(template.id);
 
       // Persist the plan BEFORE Promise.all so the full planned_exercise_ids is
@@ -522,25 +555,29 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
         templateExercises
           .filter(te => te.exercise)
           .map(async (te, i) => {
-            const totalSets = te.warmup_sets + te.default_sets;
-            const tags: SetTag[] = [
-              ...Array(te.warmup_sets).fill('warmup' as SetTag),
-              ...Array(te.default_sets).fill('working' as SetTag),
-            ];
-            const block = await buildExerciseBlock(workout.id, te.exercise!, totalSets, te.rest_seconds, tags, i);
+            const setPlans = Array.from({ length: te.warmup_sets + te.default_sets }, (_, setIdx) => ({
+              tag: setIdx < te.warmup_sets ? 'warmup' as const : 'working' as const,
+            }));
+            const block = await buildExerciseBlock(workout.id, te.exercise!, setPlans, te.rest_seconds, i);
             block.originalWarmupSets = te.warmup_sets;
             block.originalWorkingSets = te.default_sets;
             return block;
           })
       );
 
-      if (startGeneration !== cancelGenerationRef.current) return;
+      if (startGeneration !== cancelGenerationRef.current) {
+        await deleteWorkout(workout.id).catch(error => Sentry.captureException(error));
+        return;
+      }
+      await publishWorkoutStart(workout.id, initialRestSettings(blocks));
       activateWorkout(workout, blocks, template.name);
     } catch (e: unknown) {
+      if (createdWorkout) await deleteWorkout(createdWorkout.id).catch(error => Sentry.captureException(error));
       if (__DEV__) console.error('Failed to start workout', e);
       Sentry.captureException(e);
       Alert.alert('Error', 'Failed to start workout. Please try again.');
     } finally {
+      startingRef.current = false;
       setStartingTemplateId(null);
     }
   }
@@ -561,30 +598,38 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
   }, []);
 
   async function handleStartEmpty() {
+    if (startingRef.current || workoutRef.current) return;
+    startingRef.current = true;
     const startGeneration = cancelGenerationRef.current;
     try {
       setLoading(true);
       const workout = await startWorkout(null);
       // No plan to persist — planned_exercise_ids defaults to NULL in the DB.
       // confirmFinish guards with `if (plannedIds && plannedIds.length > 0)`.
-      if (startGeneration !== cancelGenerationRef.current) return;
+      if (startGeneration !== cancelGenerationRef.current) {
+        await deleteWorkout(workout.id).catch(error => Sentry.captureException(error));
+        return;
+      }
       activateWorkout(workout, []);
     } catch (e: unknown) {
       if (__DEV__) console.error('Failed to start empty workout', e);
       Sentry.captureException(e);
       Alert.alert('Error', 'Failed to start workout. Please try again.');
     } finally {
+      startingRef.current = false;
       setLoading(false);
     }
   }
 
   async function handleStartFromUpcoming() {
-    if (!upcomingWorkout) return;
+    if (!upcomingWorkout || startingRef.current || workoutRef.current) return;
+    startingRef.current = true;
+    let createdWorkout: Workout | undefined;
     const startGeneration = cancelGenerationRef.current;
     try {
       setLoading(true);
-      await historyPulledRef.current;
-      const workout = await startWorkout(upcomingWorkout.workout.template_id, upcomingWorkout.workout.id);
+      const workout = await startWorkout(upcomingWorkout.workout.template_id, upcomingWorkout.workout.id, true);
+      createdWorkout = workout;
       const plannedExercises = upcomingWorkout.exercises.filter(upEx => upEx.exercise);
 
       // Persist the plan BEFORE Promise.all so the full planned_exercise_ids is
@@ -593,10 +638,16 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
 
       const blocks = await Promise.all(
         plannedExercises.map(async (upEx, i) => {
-          const sets = upEx.sets ?? [];
-          const setCount = Math.max(sets.length, 1);
-          const tagOverrides: SetTag[] = sets.map(s => s.tag ?? 'working');
-          return buildExerciseBlock(workout.id, upEx.exercise!, setCount, upEx.rest_seconds, tagOverrides, i);
+          const setPlans = upEx.sets?.length
+            ? upEx.sets.map(s => ({
+                tag: s.tag ?? 'working',
+                target_weight: s.target_weight,
+                target_reps: s.target_reps,
+                target_rpe: s.target_rpe,
+              }))
+            : [{ tag: 'working' as const }];
+          const block = await buildExerciseBlock(workout.id, upEx.exercise!, setPlans, upEx.rest_seconds, i);
+          return { ...block, coachTip: upEx.notes };
         })
       );
 
@@ -617,55 +668,23 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
         }
       }
 
-      try {
-        const targetUpdates: Promise<void>[] = [];
-        for (const block of blocks) {
-          const upEx = upcomingWorkout.exercises.find(e => e.exercise_id === block.exercise.id);
-          if (!upEx?.sets) continue;
-          for (const set of block.sets) {
-            const target = upEx.sets.find(s => s.set_number === set.set_number);
-            if (target) {
-              targetUpdates.push(updateWorkoutSet(set.id, {
-                target_weight: target.target_weight,
-                target_reps: target.target_reps,
-                target_rpe: target.target_rpe ?? null,
-              }));
-            }
-          }
-        }
-        await Promise.all(targetUpdates);
-      } catch (targetErr) {
-        if (__DEV__) console.warn('Failed to persist target values:', targetErr);
-        Sentry.captureException(targetErr);
-      }
+      const exerciseNotes = Object.fromEntries(plannedExercises.filter(ex => ex.notes).map(ex => [ex.exercise_id, ex.notes]));
+      await updateWorkoutCoachNotes(workout.id, upcomingWorkout.workout.notes ?? null,
+        Object.keys(exerciseNotes).length ? JSON.stringify(exerciseNotes) : null);
 
-      // Persist coach notes from upcoming workout onto the workout row
-      try {
-        const coachNotes = upcomingWorkout.workout.notes ?? null;
-        const exerciseCoachNotesMap: Record<string, string> = {};
-        for (const upEx of upcomingWorkout.exercises) {
-          if (upEx.notes) {
-            exerciseCoachNotesMap[upEx.exercise_id] = upEx.notes;
-          }
-        }
-        const exerciseCoachNotes = Object.keys(exerciseCoachNotesMap).length > 0
-          ? JSON.stringify(exerciseCoachNotesMap)
-          : null;
-        await updateWorkoutCoachNotes(workout.id, coachNotes, exerciseCoachNotes);
-      } catch (coachErr) {
-        if (__DEV__) console.warn('Failed to persist coach notes:', coachErr);
-        Sentry.captureException(coachErr);
+      if (startGeneration !== cancelGenerationRef.current) {
+        await deleteWorkout(workout.id).catch(error => Sentry.captureException(error));
+        return;
       }
-
-      if (startGeneration !== cancelGenerationRef.current) return;
-      setUpcomingTargets(upcomingWorkout.exercises);
-      if (startGeneration !== cancelGenerationRef.current) return;
-      activateWorkout(workout, blocks);
+      await publishWorkoutStart(workout.id, initialRestSettings(blocks));
+      activateWorkout(workout, blocks, templates.find(t => t.id === workout.template_id)?.name);
     } catch (e: unknown) {
+      if (createdWorkout) await deleteWorkout(createdWorkout.id).catch(error => Sentry.captureException(error));
       if (__DEV__) console.error('Failed to start upcoming workout', e);
       Sentry.captureException(e);
       Alert.alert('Error', 'Failed to start workout. Please try again.');
     } finally {
+      startingRef.current = false;
       setLoading(false);
     }
   }
@@ -686,10 +705,23 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
 
   async function handleAddExerciseToWorkout(exercise: Exercise) {
     const workout = workoutRef.current;
-    if (!workout) return;
+    if (!workout || addingExerciseRef.current || blocksRef.current.some(b => b.exercise.id === exercise.id)) return;
+    addingExerciseRef.current = true;
+    try {
+      await appendExercise(workout, exercise);
+    } catch (e) {
+      Sentry.captureException(e);
+      Alert.alert('Could not add exercise', 'Please try again.');
+    } finally {
+      addingExerciseRef.current = false;
+    }
+  }
 
-    setShowAddExercise(false);
-    const { previousSets, lastTime } = await getExerciseHistoryData(exercise.id);
+  async function appendExercise(workout: Workout, exercise: Exercise): Promise<boolean> {
+    const [{ previousSets, lastTime }, userNotes, bestE1RMRaw] = await Promise.all([
+      getExerciseHistoryData(exercise.id), getUserExerciseNotes(exercise.id), getBestE1RM(exercise.id),
+    ]);
+    if (workoutRef.current?.id !== workout.id || finishingRef.current) return false;
     // Use max(existing exercise_order) + 1 instead of length + 1 to avoid collision
     // when handleRemoveExercise has left gaps in the sequence (e.g. blocks=[1,3], length+1=3 collides).
     const existingOrders = blocksRef.current.flatMap(b => b.sets.map(s => s.exercise_order ?? 0));
@@ -708,10 +740,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       exercise_order: nextExerciseOrder,
       programmed_order: null,
     });
-    const [userNotes, bestE1RMRaw] = await Promise.all([
-      getUserExerciseNotes(exercise.id),
-      getBestE1RM(exercise.id),
-    ]);
+    if (workoutRef.current?.id !== workout.id) return false;
     const stickyNotes = userNotes?.machine_notes ?? '';
     const bestE1RM = bestE1RMRaw ?? undefined;
     originalBestE1RMRef.current.set(exercise.id, bestE1RM);
@@ -727,58 +756,82 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
         rpe: '',
         tag: 'working',
         is_completed: false,
-        previous: previousSets[0] ?? null,
         exercise_order: nextExerciseOrder,
       }],
+      previousSets,
       lastTime,
-      machineNotesExpanded: stickyNotes.length > 0,
+      machineNotesExpanded: false,
       machineNotes: stickyNotes,
-      restSeconds: REST_SECONDS[exercise.training_goal] ?? DEFAULT_REST_SECONDS,
+      restSeconds: userNotes?.default_rest_seconds ?? REST_SECONDS[exercise.training_goal] ?? DEFAULT_REST_SECONDS,
       restEnabled: true,
       bestE1RM,
     };
 
     const wasEmpty = blocksRef.current.length === 0;
     setExerciseBlocks((prev) => [...prev, newBlock]);
+    setShowAddExercise(false);
     if (wasEmpty) {
       startWorkoutActivityProp(newBlock.exercise.name, `Set 1/${newBlock.sets.length}`);
     }
     syncWidgetState([...blocksRef.current, newBlock]);
+    return true;
   }
 
   async function handleCreateAndAddExercise() {
+    if (creatingExerciseRef.current || addingExerciseRef.current) return;
     if (!newExName.trim()) {
       setNewExValidation('Exercise name is required');
       return;
     }
+    const workout = workoutRef.current;
+    if (!workout) return;
+    creatingExerciseRef.current = true;
+    let exerciseWasCreated = false;
     setNewExValidation('');
     try {
-      const exercise = await createExercise({
-        name: newExName.trim(),
-        type: newExType,
-        muscle_groups: newExMuscles,
-        training_goal: 'hypertrophy',
-        description: newExDescription.trim(),
-      });
+      let exercise = pendingCreatedExerciseRef.current;
+      if (!exercise || exercise.name !== newExName.trim()) {
+        exercise = await createExercise({
+          name: newExName.trim(),
+          type: exerciseTypeForEquipment(newExType),
+          muscle_groups: newExMuscles,
+          training_goal: 'hypertrophy',
+          description: descriptionWithEquipment(newExDescription.trim(), newExType),
+        });
+        pendingCreatedExerciseRef.current = exercise;
+        exerciseWasCreated = true;
+      }
+      addingExerciseRef.current = true;
+      let added = false;
+      try { added = await appendExercise(workout, exercise); }
+      finally { addingExerciseRef.current = false; }
+      if (!added) return;
+      pendingCreatedExerciseRef.current = null;
       setNewExName('');
-      setNewExType('weighted');
+      setNewExType(null);
       setNewExMuscles([]);
       setNewExDescription('');
       setShowCreateInWorkout(false);
-      await handleAddExerciseToWorkout(exercise);
     } catch (e) {
       if (__DEV__) console.error('Failed to create and add exercise:', e);
       Sentry.captureException(e);
+      Alert.alert('Could not add exercise', exerciseWasCreated || pendingCreatedExerciseRef.current
+        ? 'The exercise was saved. Try adding it again.'
+        : 'Please try again.');
+    } finally {
+      creatingExerciseRef.current = false;
     }
   }
 
   // ─── Session notes ───
 
   const handleSessionNotesChange = useCallback((text: string) => {
+    workoutNotesRef.current = text;
     setWorkoutNotes(text);
+    const workout = workoutRef.current;
     if (sessionNotesDebounceRef.current) clearTimeout(sessionNotesDebounceRef.current);
     sessionNotesDebounceRef.current = setTimeout(() => {
-      const workout = workoutRef.current;
+      sessionNotesDebounceRef.current = null;
       if (workout) updateWorkoutSessionNotes(workout.id, text || null).catch(e => Sentry.captureException(e));
     }, 500);
   }, []);
@@ -790,7 +843,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
   // screen and the note was never written. useNotesDebounce and confirmFinish both flush via a
   // ref for exactly this reason; workoutNotesRef already existed here but went unused on unmount.
   useEffect(() => {
-    return () => {
+    const flushSessionNotes = () => {
       if (sessionNotesDebounceRef.current) {
         clearTimeout(sessionNotesDebounceRef.current);
         sessionNotesDebounceRef.current = null;
@@ -801,6 +854,10 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
         }
       }
     };
+    const subscription = AppState.addEventListener('change', state => {
+      if (state !== 'active') flushSessionNotes();
+    });
+    return () => { subscription.remove(); flushSessionNotes(); };
   }, [workoutRef]);
 
   // ─── Cancel workout ───
@@ -817,23 +874,27 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
           onPress: async () => {
             cancelGenerationRef.current += 1;
             const workout = workoutRef.current;
+            if (!workout || finishingRef.current) return;
+            try {
+              await deleteWorkout(workout.id);
+            } catch (error) {
+              Sentry.captureException(error);
+              Alert.alert('Could not discard workout', 'Your workout is still open. Please try again.');
+              return;
+            }
             if (sessionNotesDebounceRef.current) {
               clearTimeout(sessionNotesDebounceRef.current);
               sessionNotesDebounceRef.current = null;
             }
-            if (workout) {
-              await deleteWorkout(workout.id);
-            }
             clearPendingSetWrites();
             clearPendingNotes();
             dismissRest();
-            stopWorkoutActivity();
+            Promise.resolve(stopWorkoutActivity()).catch(e => Sentry.captureException(e));
             setActiveWorkout(null);
             workoutRef.current = null;
             loadFailedRef.current = false;
             setTemplateName(null);
             setExerciseBlocks([]);
-            setUpcomingTargets(null);
             setWorkoutNotes('');
             prSetIdsRef.current = new Set();
             originalBestE1RMRef.current.clear();
@@ -848,6 +909,10 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
   // ─── Finish workout ───
 
   function handleFinish() {
+    if (addingExerciseRef.current || options.changingBlocks?.current) {
+      Alert.alert('Saving exercise changes', 'Try Finish again in a moment.');
+      return;
+    }
     // Read from blocksRef.current — not exerciseBlocks state — to avoid stale
     // validation when Finish fires inside the 300ms debounce window. Matches
     // confirmFinish, which also reads the ref.
@@ -865,15 +930,12 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     const workout = workoutRef.current;
     if (!workout) return;
 
-    // Re-entrancy guard. The modal closes immediately but the work below awaits SQLite and
-    // (previously) an unbounded network call, so on a slow connection the app looked frozen
-    // and a second Finish tap re-entered this function. insertSkippedPlaceholderSets inserts
-    // a fresh uuid() with no dedupe, so every planned-but-skipped exercise gained duplicate
-    // ghost rows, which then synced and were double-reported to the coach.
+    // A second tap can arrive before the modal closes and SQLite commits.
     if (finishingRef.current) return;
     finishingRef.current = true;
 
     setShowFinishModal(false);
+    setLoading(true);
 
     try {
       await runFinish(workout);
@@ -886,13 +948,13 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       );
     } finally {
       finishingRef.current = false;
+      setLoading(false);
     }
   }
 
   async function runFinish(workout: Workout) {
     // Flush any pending debounced writes before finishing
-    flushPendingSetWrites();
-    flushPendingNotes();
+    await Promise.all([flushPendingSetWrites(), flushPendingNotes()]);
 
     // FIX-2: Use blocksRef.current instead of exerciseBlocks (React state) to
     // avoid a stale closure if sets were completed while the Finish modal was open.
@@ -902,27 +964,15 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     // exercise that is missing from the current blocks (user removed it mid-workout
     // or never engaged with it). Ghosts carry programmed_order so the coach can
     // detect "planned but skipped" after finish.
-    try {
-      const plannedIds = await getPlannedExerciseIds(workout.id);
-      if (plannedIds && plannedIds.length > 0) {
-        const presentIds = new Set(currentBlocks.map(b => b.exercise.id));
-        // Dedup plannedIds: duplicate exercise_ids use the FIRST occurrence's position.
-        const seen = new Set<string>();
-        const skipped: Array<{ exercise_id: string; programmed_order: number }> = [];
-        plannedIds.forEach((exerciseId, i) => {
-          if (seen.has(exerciseId)) return;
-          seen.add(exerciseId);
-          if (!presentIds.has(exerciseId)) {
-            skipped.push({ exercise_id: exerciseId, programmed_order: i + 1 });
-          }
-        });
-        if (skipped.length > 0) {
-          await insertSkippedPlaceholderSets(workout.id, skipped);
-        }
-      }
-    } catch (e) {
-      if (__DEV__) console.warn('Failed to insert skipped placeholder sets:', e);
-      Sentry.captureException(e);
+    const plannedIds = await getPlannedExerciseIds(workout.id);
+    if (plannedIds?.length) {
+      const seen = new Set(currentBlocks.map(b => b.exercise.id));
+      const skipped: Array<{ exercise_id: string; programmed_order: number }> = [];
+      plannedIds.forEach((exerciseId, i) => {
+        if (!seen.has(exerciseId)) skipped.push({ exercise_id: exerciseId, programmed_order: i + 1 });
+        seen.add(exerciseId);
+      });
+      if (skipped.length) await insertSkippedPlaceholderSets(workout.id, skipped);
     }
 
     const setOrderEntries: Array<{ id: string; order: number }> = [];
@@ -934,7 +984,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     await stampExerciseOrder(workout.id, setOrderEntries);
 
     let totalSets = 0;
-    let exerciseCount = currentBlocks.length;
+    const exerciseCount = currentBlocks.filter(block => block.sets.some(set => set.is_completed)).length;
     for (const block of currentBlocks) {
       for (const s of block.sets) {
         if (s.is_completed) {
@@ -960,19 +1010,19 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     await finishWorkout(workout.id, latestNotes || undefined);
 
     if (workout.upcoming_workout_id) {
-      clearLocalUpcomingWorkout().catch(e => Sentry.captureException(e));
+      clearLocalUpcomingWorkout(workout.upcoming_workout_id).catch(e => Sentry.captureException(e));
       // Fire-and-forget: this is an unbounded network round trip, and awaiting it here held
       // back dismissRest/stopWorkoutActivity/setShowSummary. On gym wifi the modal had already
       // closed, the Live Activity kept running, and nothing happened for as long as the request
       // hung. deleteUpcomingWorkoutFromSupabase never throws — it reports to Sentry itself.
-      deleteUpcomingWorkoutFromSupabase(workout.upcoming_workout_id);
+      deleteUpcomingWorkoutFromSupabase(workout.upcoming_workout_id).catch(e => Sentry.captureException(e));
       setUpcomingWorkout(null);
     }
 
     fireAndForgetSync();
 
     dismissRest();
-    stopWorkoutActivity();
+    Promise.resolve(stopWorkoutActivity()).catch(e => Sentry.captureException(e));
 
     try { Vibration.vibrate([0, 100, 50, 100, 50, 200]); } catch {}
 
@@ -1020,8 +1070,8 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
   function handleUpdateTemplate() {
     if (!templateUpdatePlan) return;
     Alert.alert(
-      'Update Template?',
-      'This will apply the detected changes to your template.',
+      'Update routine?',
+      'Use these changes the next time you start this routine.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -1038,7 +1088,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
             } catch (e) {
               if (__DEV__) console.error('Failed to update template:', e);
               Sentry.captureException(e);
-              Alert.alert('Error', 'Failed to update template.');
+              Alert.alert('Couldn’t update routine', 'Your workout is saved. Try updating the routine again.');
             }
           },
         },
@@ -1054,7 +1104,6 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       loadFailedRef.current = false;
       setTemplateName(null);
       setExerciseBlocks([]);
-      setUpcomingTargets(null);
       setWorkoutNotes('');
       prSetIdsRef.current = new Set();
       originalBestE1RMRef.current.clear();
@@ -1065,11 +1114,11 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     };
     if (templateUpdatePlan) {
       Alert.alert(
-        'Discard Template Changes?',
-        "You have unapplied template changes. They won't be saved.",
+        'Keep the original routine?',
+        "Your workout is saved. You can keep the routine as it was or go back to update it.",
         [
-          { text: 'Go Back', style: 'cancel' },
-          { text: 'Discard', style: 'destructive', onPress: dismiss },
+          { text: 'Go back', style: 'cancel' },
+          { text: 'Keep routine', onPress: dismiss },
         ]
       );
     } else {
@@ -1084,15 +1133,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
   // ─── Notification permissions (one-time) ───
 
   useEffect(() => {
-    requestNotificationPermissions();
-  }, []);
-
-  // ─── Cleanup ───
-
-  useEffect(() => {
-    return () => {
-      flushPendingNotes();
-    };
+    Promise.resolve(requestNotificationPermissions()).catch(e => Sentry.captureException(e));
   }, []);
 
   return {
@@ -1102,8 +1143,6 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     templates,
     startingTemplateId,
     upcomingWorkout,
-    upcomingTargets,
-    upcomingTargetsRef,
     showFinishModal,
     setShowFinishModal,
     showSummary,

@@ -16,6 +16,8 @@ import {
   pullWorkoutHistoryStrict,
 } from '../services/sync';
 import { withTimeout } from '../utils/withTimeout';
+import { isSampleProfile } from '../services/sampleProfile';
+import { prepareSampleProfile } from '../services/sampleData';
 
 const SYNC_TIMEOUT_MS = 30000;
 const LOCAL_DATA_OWNER_KEY = 'liftai-local-data-owner';
@@ -26,6 +28,8 @@ interface AuthContextValue {
   session: Session | null;
   user: User | null;
   authPhase: AuthPhase;
+  loadFailed?: boolean;
+  retry?: () => void;
 }
 
 async function readDurableLocalDataOwner(): Promise<string | null> {
@@ -53,6 +57,8 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [authPhase, setAuthPhase] = useState<AuthPhase>('initializing');
+  const [loadFailed, setLoadFailed] = useState(false);
+  const retryRef = React.useRef<() => void>(() => {});
   const previousUserIdRef = React.useRef<string | null>(null);
   // Owner of the data currently on disk. Unlike previousUserIdRef this is NOT cleared on
   // sign-out, so signing back in as the same account is recognised as a resume rather than
@@ -64,6 +70,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let isDisposed = false;
     const initialGeneration = authGenerationRef.current;
+    if (isSampleProfile) {
+      setCurrentUserId('sample');
+      const load = () => {
+        setLoadFailed(false);
+        prepareSampleProfile().then(() => {
+          if (!isDisposed) setAuthPhase('ready');
+        }).catch(error => {
+          Sentry.captureException(error);
+          if (!isDisposed) setLoadFailed(true);
+        });
+      };
+      retryRef.current = load;
+      load();
+      return () => { isDisposed = true; };
+    }
 
     const isCurrentReconciliation = (generation: number, userId: string) => (
       !isDisposed
@@ -113,6 +134,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       userId: string,
       localOwnerAtEvent: string | null,
     ) => {
+      setLoadFailed(false);
       // Supabase invokes onAuthStateChange while holding an internal auth lock. Deferring the
       // queue join by one microtask guarantees the callback returns before any pull can call
       // auth APIs (notably getSession), avoiding a lock inversion/deadlock.
@@ -145,6 +167,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               // so a timed-out pull cannot later mark ready or continue into later pulls.
               if (isCurrentReconciliation(generation, userId)) {
                 authGenerationRef.current += 1;
+                setLoadFailed(true);
+                retryRef.current = () => {
+                  if (isDisposed || previousUserIdRef.current !== userId) return;
+                  scheduleReconciliation(++authGenerationRef.current, userId, localDataOwnerRef.current);
+                };
               }
             } finally {
               // A timeout only settles the race, not the SQLite/network work it raced. Keep
@@ -161,7 +188,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       });
     };
 
-    supabase.auth.getSession()
+    const restoreSession = () => {
+      setLoadFailed(false);
+      supabase.auth.getSession()
       .then(async ({ data: { session: restoredSession } }) => {
         // An auth event won the race. Its synchronous capture is newer than this stale read.
         if (isDisposed || authGenerationRef.current !== initialGeneration) return;
@@ -209,11 +238,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           authGenerationRef.current = generation;
           setAuthPhase('syncing');
           scheduleReconciliation(generation, restoredSession.user.id, durableOwner);
+        } else {
+          setAuthPhase('ready');
         }
       })
       .catch((error) => {
         Sentry.captureException(error);
         if (__DEV__) console.error('Failed to get session:', error);
+        if (!isDisposed && authGenerationRef.current === initialGeneration && previousUserIdRef.current) {
+          setAuthPhase('syncing');
+          setLoadFailed(true);
+          retryRef.current = restoreSession;
+        }
       })
       .finally(() => {
         // Do not let a late initial getSession completion expose a user while a newer sign-in
@@ -222,6 +258,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setAuthPhase(prev => prev === 'initializing' ? 'ready' : prev);
         }
       });
+    };
+    restoreSession();
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
       (event, newSession) => {
@@ -235,6 +273,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         previousUserIdRef.current = newUserId;
 
         if (event === 'SIGNED_OUT') {
+          setLoadFailed(false);
           authGenerationRef.current += 1;
           Sentry.setUser(null);
           // No authenticated corpus is rendered after sign-out, so the login screen is safe to
@@ -265,8 +304,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ session, user: session?.user ?? null, authPhase }),
-    [session, authPhase]
+    () => ({ session, user: session?.user ?? null, authPhase, loadFailed, retry: () => retryRef.current() }),
+    [session, authPhase, loadFailed]
   );
 
   return (

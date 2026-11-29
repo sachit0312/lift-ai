@@ -20,7 +20,6 @@ function makeBlock(completedCount: number): ExerciseBlock {
       rpe: '',
       tag: 'working',
       is_completed: i < completedCount,
-      previous: null,
     })),
     lastTime: null,
     machineNotesExpanded: false,

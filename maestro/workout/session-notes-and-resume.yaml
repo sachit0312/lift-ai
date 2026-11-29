@@ -1,0 +1,56 @@
+appId: com.sachitgoyal.liftai
+---
+- runFlow: ../setup/reset-sample.yaml
+- tapOn:
+    id: start-upcoming-workout
+- tapOn:
+    id: finish-workout-btn
+- assertVisible: No Sets Completed
+- tapOn: OK
+- tapOn:
+    id: check-0-1
+- tapOn: Skip rest
+- tapOn: Collapse Bench Press
+- scrollUntilVisible:
+    element:
+      id: session-notes-input
+    direction: DOWN
+- tapOn:
+    id: session-notes-input
+- inputText: Paused on the last rep
+- scroll
+- tapOn:
+    id: tab-progress
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: sets-progress
+      text: 1/12 sets
+    timeout: 10000
+- tapOn: Collapse Bench Press
+- scrollUntilVisible:
+    element:
+      id: session-notes-input
+    direction: DOWN
+- assertVisible:
+    id: session-notes-input
+    text: Paused on the last rep
+- tapOn:
+    id: finish-workout-btn
+- tapOn:
+    id: confirm-finish-workout
+- tapOn: Done
+- runFlow:
+    when:
+      visible: 'Keep the original routine\?'
+    commands:
+      - tapOn: Keep routine
+- tapOn:
+    id: tab-progress
+- tapOn:
+    id: progress-journal-tab
+- tapOn:
+    text: Upper body.*
+    index: 0
+- assertVisible: Paused on the last rep

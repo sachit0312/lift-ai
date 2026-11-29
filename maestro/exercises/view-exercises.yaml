@@ -1,64 +1,26 @@
 appId: com.sachitgoyal.liftai
 ---
-# View exercises list and open exercise history modal
-
-# Seed exercises first to have data to display
 - runFlow: ../setup/seed-exercises.yaml
-
-# Go back to idle state after seed
 - tapOn:
-    text: "Workout.*"
-- waitForAnimationToEnd
-
-# Navigate to Exercises tab
+    id: tab-exercises
+- assertVisible:
+    id: exercise-search
 - tapOn:
-    text: "Exercises"
-- waitForAnimationToEnd
-
-# Verify Exercises screen loads with title
-- assertVisible:
-    text: "Exercises"
-
-# Verify search input is visible
-- assertVisible:
-    id: "exercise-search"
-
-# Search for an exercise
+    id: exercise-search
+- inputText: Bench
 - tapOn:
-    id: "exercise-search"
-- inputText: "Bench"
-- hideKeyboard
-
-# Verify search filters results
+    text: Bench Press,.*
 - assertVisible:
-    text: "Bench Press"
-
-# Tap exercise to open history modal
+    id: tab-details
 - tapOn:
-    text: "Bench Press"
-- waitForAnimationToEnd
-
-# Verify history modal opened
+    id: tab-history
+- extendedWaitUntil:
+    visible:
+      id: exercise-chart-group
+    timeout: 10000
 - assertVisible:
-    text: "Recent Performances"
-
-# Close modal by tapping the close icon
+    id: metric-primary
 - tapOn:
-    text: "close"
-- waitForAnimationToEnd
-
-# Verify back on exercises list
-- assertVisible:
-    id: "exercise-search"
-
-# Clear search
+    id: close-exercise-btn
 - tapOn:
-    id: "exercise-search"
-- eraseText
-- hideKeyboard
-
-# Verify both seeded exercises are visible (scroll if needed)
-- assertVisible:
-    text: "Bench Press"
-- assertVisible:
-    text: "Squat"
+    id: tab-train

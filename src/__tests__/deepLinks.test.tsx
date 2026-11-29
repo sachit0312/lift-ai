@@ -39,7 +39,9 @@ jest.mock('../screens/WorkoutScreen', () => {
   const { Text } = require('react-native');
   return {
     __esModule: true,
-    default: () => React.createElement(Text, null, 'WorkoutScreen'),
+    default: ({ onOpenAccount }: { onOpenAccount: () => void }) => React.createElement(React.Fragment, null,
+      React.createElement(Text, null, 'WorkoutScreen'),
+      React.createElement(Text, { onPress: onOpenAccount }, 'Account shortcut')),
   };
 });
 
@@ -212,7 +214,7 @@ describe('Navigation breadcrumbs via Sentry', () => {
     });
 
     // Navigate to another tab to trigger onStateChange
-    const historyTab = getByText('History');
+    const historyTab = getByText('Progress');
     await act(async () => {
       fireEvent.press(historyTab);
     });
@@ -239,7 +241,7 @@ describe('Navigation breadcrumbs via Sentry', () => {
     });
 
     // Navigate to History tab
-    const historyTab = getByText('History');
+    const historyTab = getByText('Progress');
     await act(async () => {
       fireEvent.press(historyTab);
     });
@@ -265,7 +267,7 @@ describe('Navigation breadcrumbs via Sentry', () => {
     });
 
     // Navigate to Profile tab
-    const profileTab = getByText('Profile');
+    const profileTab = getByText('Account shortcut');
     await act(async () => {
       fireEvent.press(profileTab);
     });

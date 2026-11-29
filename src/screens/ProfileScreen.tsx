@@ -8,7 +8,6 @@ import {
   TouchableOpacity,
   Alert,
   Modal,
-  Platform,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -17,8 +16,12 @@ import { useFocusEffect } from '@react-navigation/native';
 import { colors, spacing, fontSize, fontWeight, borderRadius, layout, modalStyles } from '../theme';
 import { useAuth } from '../contexts/AuthContext';
 import { supabase, deleteAccount } from '../services/supabase';
-import { getWorkoutHistory, getPRsThisWeek, clearAllLocalData } from '../services/database';
+import { getFinishedWorkoutDates, getPRsThisWeek, getActiveWorkout, clearAllLocalData } from '../services/database';
+import { parseWorkoutTime } from '../utils/format';
 import { calculateStreak } from '../utils/streakCalculation';
+import { SampleProfileButton } from '../components/SampleProfileButton';
+import { isSampleProfile } from '../services/sampleProfile';
+import * as Sentry from '@sentry/react-native';
 
 interface Stats {
   totalWorkouts: number;
@@ -46,27 +49,24 @@ export default function ProfileScreen() {
       (async () => {
         if (!hasLoadedOnce.current) setLoading(true);
         try {
-          const history = await getWorkoutHistory();
+          const [dates, prsThisWeek] = await Promise.all([getFinishedWorkoutDates(), getPRsThisWeek()]);
 
           const now = new Date();
           const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
-          const thisMonth = history.filter(
-            (w) => new Date(w.started_at) >= monthStart,
-          ).length;
-
-          const prsThisWeek = await getPRsThisWeek();
-
-          const streak = calculateStreak(history.map(w => w.started_at));
+          const thisMonth = dates.filter(date => parseWorkoutTime(date) >= monthStart.getTime()).length;
+          const streak = calculateStreak(dates);
 
           if (!cancelled) {
             setStats({
-              totalWorkouts: history.length,
+              totalWorkouts: dates.length,
               thisMonth,
               prsThisWeek,
               streak,
             });
           }
+        } catch (error) {
+          Sentry.captureException(error);
         } finally {
           if (!cancelled) {
             hasLoadedOnce.current = true;
@@ -80,17 +80,35 @@ export default function ProfileScreen() {
     }, []),
   );
 
-  const statCards = useMemo<{ label: string; value: string; icon: keyof typeof Ionicons.glyphMap; color: string }[]>(() => [
-    { label: 'Total Workouts', value: `${stats.totalWorkouts}`, icon: 'fitness-outline', color: colors.primary },
-    { label: 'This Month', value: `${stats.thisMonth}`, icon: 'calendar-outline', color: colors.success },
-    { label: 'PRs This Week', value: `${stats.prsThisWeek}`, icon: 'trophy-outline', color: colors.warning },
-    { label: 'Streak', value: stats.streak > 0 ? `${stats.streak} day${stats.streak > 1 ? 's' : ''}` : '—', icon: 'flame-outline', color: colors.error },
-  ], [stats.totalWorkouts, stats.thisMonth, stats.prsThisWeek, stats.streak]);
+  const statCards = useMemo(() => [
+    { label: 'Total Workouts', value: String(stats.totalWorkouts) },
+    { label: 'This Month', value: String(stats.thisMonth) },
+    { label: 'PRs This Week', value: String(stats.prsThisWeek) },
+    { label: 'Streak', value: stats.streak ? `${stats.streak} day${stats.streak === 1 ? '' : 's'}` : '—' },
+  ], [stats]);
 
-  const handleLogout = () => {
-    Alert.alert('Log Out', 'Are you sure you want to log out?', [
+  const handleLogout = async () => {
+    try {
+      if (await getActiveWorkout()) {
+        Alert.alert('Workout in progress', 'Finish or discard your workout before signing out.');
+        return;
+      }
+    } catch (error) {
+      Sentry.captureException(error);
+      Alert.alert('Could not check your workout', 'Please try again.');
+      return;
+    }
+    Alert.alert('Sign out?', 'You can sign back in with this account.', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Log Out', style: 'destructive', onPress: () => supabase.auth.signOut() },
+      { text: 'Sign out', onPress: async () => {
+        try {
+          const { error } = await supabase.auth.signOut();
+          if (error) throw error;
+        } catch (error) {
+          Sentry.captureException(error);
+          Alert.alert('Could not sign out', 'Please try again.');
+        }
+      } },
     ]);
   };
 
@@ -151,55 +169,61 @@ export default function ProfileScreen() {
 
   const handleCopyToken = async () => {
     if (session?.access_token) {
-      await Clipboard.setStringAsync(session.access_token);
-      setTokenCopied(true);
+      try {
+        await Clipboard.setStringAsync(session.access_token);
+        setTokenCopied(true);
+      } catch (error) {
+        Sentry.captureException(error);
+        Alert.alert('Could not copy the token', 'Please try again.');
+      }
     }
   };
 
   if (loading) {
     return (
-      <SafeAreaView style={styles.centered} edges={['top']}>
+      <SafeAreaView style={styles.centered} edges={['bottom']}>
         <ActivityIndicator color={colors.primary} size="large" />
       </SafeAreaView>
     );
   }
 
   return (
-    <SafeAreaView style={styles.container} edges={['top']}>
+    <SafeAreaView style={styles.container} edges={['bottom']}>
       <ScrollView contentContainerStyle={styles.content}>
       {/* Profile header */}
       <View style={styles.profileHeader}>
-        <View style={styles.avatar}>
-          <Ionicons name="person" size={36} color={colors.primary} />
-        </View>
-        <Text style={styles.title}>Profile</Text>
-        <Text style={styles.subtitle}>{user?.email ?? 'Athlete'}</Text>
+        <Text accessibilityRole="header" style={styles.title}>{isSampleProfile ? 'Sample profile' : 'Profile'}</Text>
+        <Text style={styles.subtitle}>{isSampleProfile ? 'Practice workouts are saved on this device.' : user?.email ?? 'Athlete'}</Text>
       </View>
 
+      <Text style={styles.sectionTitle}>Training</Text>
       <View style={styles.statsGrid}>
-        {statCards.map((card, i) => (
-          <View key={i} style={[styles.statCard, { borderTopWidth: 2, borderTopColor: card.color }]}>
-            <Ionicons name={card.icon} size={24} color={card.color} style={{ marginBottom: spacing.xs }} />
+        {statCards.map(card => (
+          <View key={card.label} style={styles.statCard}>
             <Text style={styles.statValue}>{card.value}</Text>
             <Text style={styles.statLabel}>{card.label}</Text>
           </View>
         ))}
       </View>
-
+      <Text style={styles.sectionTitle}>Profiles</Text>
+      <SampleProfileButton inProfile />
+      {!isSampleProfile && <>
+      <Text style={styles.sectionTitle}>Account access</Text>
       <TouchableOpacity style={styles.mcpTokenButton} onPress={handleGetMCPToken} testID="mcp-token-btn">
         <Ionicons name="key-outline" size={20} color={colors.primary} />
-        <Text style={styles.mcpTokenText}>Get MCP Token</Text>
+        <Text style={styles.mcpTokenText}>Coach connection</Text>
       </TouchableOpacity>
 
       <TouchableOpacity style={styles.logoutButton} onPress={handleLogout} testID="logout-btn">
         <Ionicons name="log-out-outline" size={20} color={colors.error} />
-        <Text style={styles.logoutText}>Log Out</Text>
+        <Text style={styles.logoutText}>Sign out</Text>
       </TouchableOpacity>
 
       <TouchableOpacity style={styles.deleteAccountButton} onPress={handleDeleteAccount} testID="delete-account-btn">
         <Ionicons name="trash-outline" size={20} color={colors.error} />
         <Text style={styles.deleteAccountText}>Delete Account</Text>
       </TouchableOpacity>
+      </>}
       </ScrollView>
 
       {/* MCP Token Modal */}
@@ -213,15 +237,9 @@ export default function ProfileScreen() {
           <View style={styles.modalContent}>
             <Text style={[modalStyles.title, { textAlign: 'center' }]}>MCP API Token</Text>
             <Text style={styles.modalDescription}>
-              Use this token to connect Claude Desktop to your workout data.
-              The token expires when you log out.
+              Copy this private access token into your Lift AI MCP client. Get a fresh token here when it expires.
             </Text>
 
-            <View style={styles.tokenBox}>
-              <Text style={styles.tokenText} numberOfLines={3} ellipsizeMode="middle">
-                {session?.access_token ?? 'No token available'}
-              </Text>
-            </View>
 
             <TouchableOpacity
               style={[styles.copyButton, tokenCopied && styles.copyButtonSuccess]}
@@ -237,12 +255,6 @@ export default function ProfileScreen() {
               </Text>
             </TouchableOpacity>
 
-            <Text style={styles.instructionsTitle}>Claude Desktop Setup:</Text>
-            <Text style={styles.instructionsText}>
-              1. Open ~/.claude/claude_desktop_config.json{'\n'}
-              2. Add the MCP server config with this token{'\n'}
-              3. Restart Claude Desktop
-            </Text>
 
             <TouchableOpacity
               style={styles.closeButton}
@@ -272,48 +284,21 @@ const styles = StyleSheet.create({
     paddingHorizontal: layout.screenPaddingH,
     paddingBottom: spacing.xxl,
   },
-  profileHeader: {
-    alignItems: 'center',
-    paddingTop: spacing.xxl,
-    paddingBottom: spacing.lg,
-  },
-  avatar: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
-    backgroundColor: colors.primaryMuted,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: spacing.md,
-    borderWidth: 2,
-    borderColor: colors.primary,
-  },
+  profileHeader: { paddingTop: spacing.lg, paddingBottom: spacing.md },
+  sectionTitle: { color: colors.textSecondary, fontSize: fontSize.sm, marginVertical: spacing.md },
   title: {
     color: colors.text,
-    fontSize: fontSize.xxl,
-    fontWeight: fontWeight.bold,
+    fontSize: fontSize.title,
+    letterSpacing: -1,
+    fontWeight: fontWeight.semibold,
   },
   subtitle: {
     color: colors.textSecondary,
     fontSize: fontSize.sm,
     marginTop: spacing.xxs,
   },
-  statsGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.sm,
-    marginBottom: spacing.xl,
-  },
-  statCard: {
-    backgroundColor: colors.surface,
-    borderRadius: borderRadius.lg,
-    padding: spacing.md,
-    width: '48%',
-    flexGrow: 1,
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
+  statsGrid: { flexDirection: 'row', flexWrap: 'wrap', borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.border },
+  statCard: { width: '50%', paddingVertical: spacing.md, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.border },
   statValue: {
     color: colors.text,
     fontSize: fontSize.xxl,
@@ -384,17 +369,6 @@ const styles = StyleSheet.create({
     marginBottom: spacing.lg,
     lineHeight: 22,
   },
-  tokenBox: {
-    backgroundColor: colors.background,
-    borderRadius: borderRadius.md,
-    padding: spacing.md,
-    marginBottom: spacing.md,
-  },
-  tokenText: {
-    color: colors.textMuted,
-    fontSize: fontSize.xs,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-  },
   copyButton: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -417,18 +391,6 @@ const styles = StyleSheet.create({
   copyButtonTextSuccess: {
     color: colors.success,
   },
-  instructionsTitle: {
-    color: colors.text,
-    fontSize: fontSize.sm,
-    fontWeight: fontWeight.semibold,
-    marginBottom: spacing.xs,
-  },
-  instructionsText: {
-    color: colors.textSecondary,
-    fontSize: fontSize.sm,
-    lineHeight: 22,
-    marginBottom: spacing.lg,
-  },
   closeButton: {
     backgroundColor: colors.primary,
     borderRadius: borderRadius.md,
@@ -438,7 +400,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   closeButtonText: {
-    color: colors.white,
+    color: colors.background,
     fontSize: fontSize.md,
     fontWeight: fontWeight.semibold,
   },

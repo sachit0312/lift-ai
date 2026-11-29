@@ -18,7 +18,7 @@ jest.mock('../../services/supabase', () => {
   // Build a mock that records all .in('workout_id', ids) invocations
   const inFn = jest.fn((field: string, ids: unknown[]) => {
     inCalls.push([field, ids]);
-    return { data: [], error: null };
+    return { order: () => ({ limit: async () => ({ data: [], error: null, count: 0 }) }) };
   });
 
   // Generate 120 workouts so we expect 3 chunks (50 + 50 + 20)
@@ -81,8 +81,10 @@ describe('Batch 4 Task 5: chunked .in() on workout_sets', () => {
     const inErr = jest.fn((field: string, ids: unknown[]) => {
       callCount++;
       inCalls.push([field, ids]);
-      if (callCount === 1) return Promise.resolve({ data: [], error: null });
-      return Promise.resolve({ data: null, error: { message: 'chunk failure' } });
+      const result = callCount === 1
+        ? { data: [], error: null, count: 0 }
+        : { data: null, error: { message: 'chunk failure' }, count: null };
+      return { order: () => ({ limit: async () => result }) };
     });
 
     const sud = require('../../services/supabase');
@@ -117,7 +119,6 @@ describe('Batch 4 Task 5: chunked .in() on workout_sets', () => {
 
     await pullWorkoutHistory();
     const setsChunks = inCalls.filter(([field]) => field === 'workout_id');
-    // At most 2 chunks should have been attempted (1 OK + 1 fails → bail).
-    expect(setsChunks.length).toBeLessThanOrEqual(2);
+    expect(setsChunks).toHaveLength(2);
   });
 });

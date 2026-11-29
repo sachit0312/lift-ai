@@ -28,7 +28,6 @@ function makeSet(overrides: Partial<LocalSet> = {}): LocalSet {
     rpe: '',
     tag: 'working',
     is_completed: false,
-    previous: null,
     ...overrides,
   };
 }
@@ -53,7 +52,6 @@ describe('useSetCompletion — double-tap guard (FIX-3)', () => {
 
     const blocksRef = { current: [block] };
     const setExerciseBlocks = jest.fn();
-    const upcomingTargetsRef = { current: null };
     const prSetIdsRef = { current: new Set<string>() };
     const originalBestE1RMRef = { current: new Map<string, number | undefined>() };
     const currentBestE1RMRef = { current: new Map<string, number | undefined>() };
@@ -66,7 +64,6 @@ describe('useSetCompletion — double-tap guard (FIX-3)', () => {
       useSetCompletion({
         blocksRef,
         setExerciseBlocks,
-        upcomingTargetsRef,
         prSetIdsRef,
         originalBestE1RMRef,
         currentBestE1RMRef,
@@ -97,7 +94,6 @@ describe('useSetCompletion — double-tap guard (FIX-3)', () => {
 
     const blocksRef = { current: [block] };
     const setExerciseBlocks = jest.fn();
-    const upcomingTargetsRef = { current: null };
     const prSetIdsRef = { current: new Set<string>() };
     const originalBestE1RMRef = { current: new Map<string, number | undefined>() };
     const currentBestE1RMRef = { current: new Map<string, number | undefined>() };
@@ -110,7 +106,6 @@ describe('useSetCompletion — double-tap guard (FIX-3)', () => {
       useSetCompletion({
         blocksRef,
         setExerciseBlocks,
-        upcomingTargetsRef,
         prSetIdsRef,
         originalBestE1RMRef,
         currentBestE1RMRef,
@@ -146,7 +141,6 @@ describe('useSetCompletion — double-tap guard (FIX-3)', () => {
 
     const blocksRef = { current: [block] };
     const setExerciseBlocks = jest.fn();
-    const upcomingTargetsRef = { current: null };
     const prSetIdsRef = { current: new Set<string>() };
     const originalBestE1RMRef = { current: new Map<string, number | undefined>() };
     const currentBestE1RMRef = { current: new Map<string, number | undefined>() };
@@ -159,7 +153,6 @@ describe('useSetCompletion — double-tap guard (FIX-3)', () => {
       useSetCompletion({
         blocksRef,
         setExerciseBlocks,
-        upcomingTargetsRef,
         prSetIdsRef,
         originalBestE1RMRef,
         currentBestE1RMRef,

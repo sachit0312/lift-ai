@@ -23,8 +23,8 @@ function makeBlock(): ExerciseBlock {
   return {
     exercise: createMockExercise({ id: 'ex-1' }),
     sets: [
-      { id: 's1', exercise_id: 'ex-1', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null, exercise_order: 1 },
-      { id: 's2', exercise_id: 'ex-1', set_number: 2, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null, exercise_order: 1 },
+      { id: 's1', exercise_id: 'ex-1', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, exercise_order: 1 },
+      { id: 's2', exercise_id: 'ex-1', set_number: 2, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, exercise_order: 1 },
     ],
     lastTime: null,
     machineNotesExpanded: false,

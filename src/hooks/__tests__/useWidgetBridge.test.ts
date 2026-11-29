@@ -28,7 +28,6 @@ function createBlock(overrides: Partial<ExerciseBlock> = {}): ExerciseBlock {
         rpe: '',
         tag: 'working' as SetTag,
         is_completed: false,
-        previous: null,
       },
       {
         id: 'set2',
@@ -39,7 +38,6 @@ function createBlock(overrides: Partial<ExerciseBlock> = {}): ExerciseBlock {
         rpe: '',
         tag: 'working' as SetTag,
         is_completed: false,
-        previous: { weight: 130, reps: 8 },
       },
     ],
     lastTime: null,
@@ -102,14 +100,14 @@ describe('useWidgetBridge', () => {
       const block0 = createBlock({
         exercise: createMockExercise({ id: 'ex-a', name: 'Squat' }),
         sets: [
-          { id: 's0', exercise_id: 'ex-a', set_number: 1, weight: '225', reps: '5', rpe: '', tag: 'working', is_completed: true, previous: null },
-          { id: 's1', exercise_id: 'ex-a', set_number: 2, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null },
+          { id: 's0', exercise_id: 'ex-a', set_number: 1, weight: '225', reps: '5', rpe: '', tag: 'working', is_completed: true },
+          { id: 's1', exercise_id: 'ex-a', set_number: 2, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false },
         ],
       });
       const block1 = createBlock({
         exercise: createMockExercise({ id: 'ex-b', name: 'Deadlift' }),
         sets: [
-          { id: 's2', exercise_id: 'ex-b', set_number: 1, weight: '315', reps: '3', rpe: '', tag: 'working', is_completed: false, previous: null },
+          { id: 's2', exercise_id: 'ex-b', set_number: 1, weight: '315', reps: '3', rpe: '', tag: 'working', is_completed: false },
         ],
       });
 
@@ -125,8 +123,8 @@ describe('useWidgetBridge', () => {
     it('falls back to last block when all sets complete', () => {
       const block = createBlock({
         sets: [
-          { id: 's0', exercise_id: 'ex1', set_number: 1, weight: '135', reps: '10', rpe: '', tag: 'working', is_completed: true, previous: null },
-          { id: 's1', exercise_id: 'ex1', set_number: 2, weight: '135', reps: '10', rpe: '', tag: 'working', is_completed: true, previous: null },
+          { id: 's0', exercise_id: 'ex1', set_number: 1, weight: '135', reps: '10', rpe: '', tag: 'working', is_completed: true },
+          { id: 's1', exercise_id: 'ex1', set_number: 2, weight: '135', reps: '10', rpe: '', tag: 'working', is_completed: true },
         ],
       });
       const options = makeOptions({ blocksRef: { current: [block] } });
@@ -223,20 +221,20 @@ describe('useWidgetBridge', () => {
       const completedBench = createBlock({
         exercise: createMockExercise({ id: 'bench', name: 'Bench Press' }),
         sets: [
-          { id: 'b1', exercise_id: 'bench', set_number: 1, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true, previous: null },
-          { id: 'b2', exercise_id: 'bench', set_number: 2, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true, previous: null },
+          { id: 'b1', exercise_id: 'bench', set_number: 1, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true },
+          { id: 'b2', exercise_id: 'bench', set_number: 2, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true },
         ],
       });
       const incompleteSq = createBlock({
         exercise: createMockExercise({ id: 'sq', name: 'Squats' }),
         sets: [
-          { id: 'sq1', exercise_id: 'sq', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null },
+          { id: 'sq1', exercise_id: 'sq', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false },
         ],
       });
       const incompleteRow = createBlock({
         exercise: createMockExercise({ id: 'row', name: 'Rows' }),
         sets: [
-          { id: 'r1', exercise_id: 'row', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null },
+          { id: 'r1', exercise_id: 'row', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false },
         ],
       });
 
@@ -260,13 +258,13 @@ describe('useWidgetBridge', () => {
       const completedBench = createBlock({
         exercise: createMockExercise({ id: 'bench', name: 'Bench Press' }),
         sets: [
-          { id: 'b1', exercise_id: 'bench', set_number: 1, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true, previous: null },
+          { id: 'b1', exercise_id: 'bench', set_number: 1, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true },
         ],
       });
       const incompleteSq = createBlock({
         exercise: createMockExercise({ id: 'sq', name: 'Squats' }),
         sets: [
-          { id: 'sq1', exercise_id: 'sq', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null },
+          { id: 'sq1', exercise_id: 'sq', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false },
         ],
       });
 
@@ -297,15 +295,15 @@ describe('useWidgetBridge', () => {
       const partialBench = createBlock({
         exercise: createMockExercise({ id: 'bench', name: 'Bench Press' }),
         sets: [
-          { id: 'b1', exercise_id: 'bench', set_number: 1, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true, previous: null },
-          { id: 'b2', exercise_id: 'bench', set_number: 2, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null },
-          { id: 'b3', exercise_id: 'bench', set_number: 3, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null },
+          { id: 'b1', exercise_id: 'bench', set_number: 1, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true },
+          { id: 'b2', exercise_id: 'bench', set_number: 2, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false },
+          { id: 'b3', exercise_id: 'bench', set_number: 3, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false },
         ],
       });
       const incompleteSq = createBlock({
         exercise: createMockExercise({ id: 'sq', name: 'Squats' }),
         sets: [
-          { id: 'sq1', exercise_id: 'sq', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null },
+          { id: 'sq1', exercise_id: 'sq', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false },
         ],
       });
 
@@ -328,13 +326,13 @@ describe('useWidgetBridge', () => {
       const completedBench = createBlock({
         exercise: createMockExercise({ id: 'bench', name: 'Bench Press' }),
         sets: [
-          { id: 'b1', exercise_id: 'bench', set_number: 1, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true, previous: null },
+          { id: 'b1', exercise_id: 'bench', set_number: 1, weight: '185', reps: '5', rpe: '', tag: 'working', is_completed: true },
         ],
       });
       const incompleteSq = createBlock({
         exercise: createMockExercise({ id: 'sq', name: 'Squats' }),
         sets: [
-          { id: 'sq1', exercise_id: 'sq', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false, previous: null },
+          { id: 'sq1', exercise_id: 'sq', set_number: 1, weight: '', reps: '', rpe: '', tag: 'working', is_completed: false },
         ],
       });
       const blocks = [completedBench, incompleteSq];

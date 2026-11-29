@@ -1,18 +1,26 @@
 // WorkoutScreen - handles both idle and active workout states
-import React, { useCallback, useEffect, useRef, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useMemo, useState } from 'react';
 import {
   View,
   Text,
   ScrollView,
   FlatList,
   TouchableOpacity,
+  Pressable,
+  StyleSheet,
   TextInput,
   ActivityIndicator,
   Modal,
   LayoutAnimation,
   UIManager,
   Platform,
+  AppState,
+  Alert,
 } from 'react-native';
+import * as Sentry from '@sentry/react-native';
+import { getAllTemplates, stampExerciseOrder, saveExerciseRestDefault } from '../services/database';
+import { isSampleProfile } from '../services/sampleProfile';
+import { moveExercise, normalizeExerciseOrder, setOrderEntries } from '../utils/workoutOrder';
 import { useRestTimer } from '../hooks/useRestTimer';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -24,17 +32,19 @@ import { useWorkoutLifecycle } from '../hooks/useWorkoutLifecycle';
 import type { ExerciseBlock } from '../types/workout';
 import type { Exercise, Workout, ExerciseWithNotes } from '../types/database';
 import { colors, spacing, fontSize, modalStyles } from '../theme';
-import { MUSCLE_GROUPS, EXERCISE_TYPE_OPTIONS_WITH_ICONS } from '../constants/exercise';
+import { MUSCLE_GROUPS } from '../constants/exercise';
+import ExerciseEquipmentOptions from '../components/ExerciseEquipmentOptions';
+import { exerciseEquipmentLabel } from '../utils/exerciseEquipment';
 import { filterExercises } from '../utils/exerciseSearch';
-import {
-  startWorkoutActivity,
-} from '../services/liveActivity';
+import { startWorkoutActivity } from '../services/liveActivity';
 import { RestTimerBar, ElapsedTimer } from '../components/WorkoutTimers';
 import ExerciseDetailModal from '../components/ExerciseDetailModal';
 import ExerciseBlockItem from '../components/ExerciseBlockItem';
 import WorkoutSummary from '../components/WorkoutSummary';
 import NoActiveWorkout from '../components/WorkoutIdleScreen';
 import ConfettiCannon from 'react-native-confetti-cannon';
+import DraggableFlatList, { RenderItemParams, ScaleDecorator } from 'react-native-draggable-flatlist';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { styles } from './WorkoutScreen.styles';
 
 // Enable LayoutAnimation on Android
@@ -47,12 +57,27 @@ const HIT_SLOP_10 = { top: 10, bottom: 10, left: 10, right: 10 };
 
 // ─── Main Component ───
 
-export default function WorkoutScreen() {
+export interface WorkoutScreenProps {
+  startTemplateRequest?: { id: string; requestId: string };
+  onStartTemplateHandled?: () => void;
+  onOpenRoutines?: () => void;
+  onOpenAccount?: () => void;
+}
+
+export default function WorkoutScreen({
+  startTemplateRequest, onStartTemplateHandled, onOpenRoutines, onOpenAccount,
+}: WorkoutScreenProps) {
   // Shared refs (created at component level to avoid circular hook deps)
   const [confettiKey, setConfettiKey] = useState(0);
   const onConfetti = useCallback(() => setConfettiKey(k => k + 1), []);
   const blocksRef = useRef<ExerciseBlock[]>([]);
   const workoutRef = useRef<Workout | null>(null);
+  const scrollRef = useRef<ScrollView>(null);
+  const blockPositionsRef = useRef<Record<string, number>>({});
+  const pendingScrollIdRef = useRef<string | null>(null);
+  const previousExerciseIdsRef = useRef<Set<string>>(new Set());
+  const [openExerciseId, setOpenExerciseId] = useState<string | null>(null);
+  const [showWorkoutOrder, setShowWorkoutOrder] = useState(false);
 
   // Notes debouncing (extracted to hook)
   const { debouncedSaveNotes, flushPendingNotes, clearPendingNotes } = useNotesDebounce();
@@ -68,8 +93,8 @@ export default function WorkoutScreen() {
   const {
     restTotal, restExerciseName, restExerciseId,
     isResting, currentEndTime,
-    startRestTimer, adjustRestTimer, dismissRest,
-  } = useRestTimer({ onRestEnd, onRestUpdate });
+    startRestTimer, adjustRestTimer, dismissRest, hasActiveRest, restoreRestTimer,
+  } = useRestTimer({ onRestEnd, onRestUpdate, workoutRef });
 
   // Widget bridge hook
   const {
@@ -89,9 +114,9 @@ export default function WorkoutScreen() {
   const {
     exerciseBlocks, setExerciseBlocks,
     originalBestE1RMRef, currentBestE1RMRef, prSetIdsRef,
-    flushPendingSetWrites, clearPendingSetWrites,
+    flushPendingSetWrites, clearPendingSetWrites, saveSet, changingBlocks,
     handleSetChange, handleCycleTag, handleAddSet, handleDeleteSet,
-    handleToggleMachineNotes, handleToggleRestTimer, handleAdjustExerciseRest,
+    handleToggleMachineNotes, handleAdjustExerciseRest,
     handleMachineNotesChange, handleRemoveExercise,
   } = useExerciseBlocks({
     workoutRef,
@@ -102,6 +127,7 @@ export default function WorkoutScreen() {
 
   // Workout lifecycle hook (loading, start/finish, add exercise, etc.)
   const lifecycle = useWorkoutLifecycle({
+    changingBlocks,
     workoutRef,
     setExerciseBlocks,
     exerciseBlocks,
@@ -112,12 +138,15 @@ export default function WorkoutScreen() {
     lastActiveBlockRef,
     syncWidgetState,
     dismissRest,
+    restoreRestTimer,
     debouncedSaveNotes,
     flushPendingNotes,
     clearPendingNotes,
     flushPendingSetWrites,
     clearPendingSetWrites,
-    startWorkoutActivity,
+    startWorkoutActivity: (name, subtitle) => {
+      return startWorkoutActivity(name, subtitle).catch(e => { Sentry.captureException(e); });
+    },
   });
 
   // Set completion hook (handleToggleComplete, validation, reorder toast)
@@ -125,21 +154,148 @@ export default function WorkoutScreen() {
     validationErrors, reorderToast,
     handleToggleComplete,
   } = useSetCompletion({
+    saveSet,
     blocksRef,
     setExerciseBlocks,
-    upcomingTargetsRef: lifecycle.upcomingTargetsRef,
     prSetIdsRef,
     originalBestE1RMRef,
     currentBestE1RMRef,
     lastActiveBlockRef,
     workoutRef,
     startRestTimer,
+    hasActiveRest,
     syncWidgetState,
     onConfetti,
   });
 
   // Stable callback for PR badge checks (avoids passing Set as prop)
   const isPRSet = useCallback((setId: string) => prSetIdsRef.current.has(setId), []);
+  const handledTemplateRequestRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!startTemplateRequest || lifecycle.loading || handledTemplateRequestRef.current === startTemplateRequest.requestId) return;
+    handledTemplateRequestRef.current = startTemplateRequest.requestId;
+    if (lifecycle.activeWorkout || workoutRef.current) {
+      onStartTemplateHandled?.();
+      return;
+    }
+    const requestedId = startTemplateRequest.id;
+    const cached = lifecycle.templates.find(item => item.id === requestedId);
+    void (async () => {
+      try {
+        const template = cached ?? (await getAllTemplates()).find(item => item.id === requestedId);
+        if (!mountedRef.current) return;
+        if (!template) {
+          Alert.alert('Routine unavailable', 'This routine could not be found. Try opening it again.');
+          return;
+        }
+        if (!workoutRef.current) await lifecycle.handleStartFromTemplate(template);
+      } catch (e) {
+        Sentry.captureException(e);
+        if (mountedRef.current) Alert.alert('Could not start routine', 'Please try again.');
+      } finally {
+        if (mountedRef.current) onStartTemplateHandled?.();
+      }
+    })();
+  }, [startTemplateRequest, lifecycle.loading, lifecycle.activeWorkout, lifecycle.templates, onStartTemplateHandled]);
+
+  useLayoutEffect(() => {
+    const previousIds = previousExerciseIdsRef.current;
+    const added = previousIds.size > 0
+      ? exerciseBlocks.find(block => !previousIds.has(block.exercise.id))
+      : null;
+    const ids = new Set(exerciseBlocks.map(block => block.exercise.id));
+    previousExerciseIdsRef.current = ids;
+    const nextOpen = added?.exercise.id
+      ?? (openExerciseId && ids.has(openExerciseId) ? openExerciseId
+        : previousIds.size === 0 || openExerciseId ? exerciseBlocks[0]?.exercise.id ?? null : null);
+    setOpenExerciseId(nextOpen);
+    const moved = nextOpen && previousIds.has(nextOpen)
+      && [...previousIds].indexOf(nextOpen) !== exerciseBlocks.findIndex(block => block.exercise.id === nextOpen);
+    if (nextOpen && (added || moved)) {
+      pendingScrollIdRef.current = nextOpen;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        const y = blockPositionsRef.current[nextOpen];
+        if (y != null && pendingScrollIdRef.current === nextOpen) {
+          scrollRef.current?.scrollTo({ y: Math.max(0, y - spacing.md), animated: true });
+          pendingScrollIdRef.current = null;
+        }
+      }));
+    }
+  }, [exerciseBlocks, openExerciseId]);
+
+  const handleToggleExercise = useCallback((exerciseId: string) => {
+    const opening = openExerciseId !== exerciseId;
+    pendingScrollIdRef.current = opening ? exerciseId : null;
+    setOpenExerciseId(opening ? exerciseId : null);
+    if (opening) requestAnimationFrame(() => requestAnimationFrame(() => {
+      const y = blockPositionsRef.current[exerciseId];
+      if (y != null && pendingScrollIdRef.current === exerciseId) {
+        scrollRef.current?.scrollTo({ y: Math.max(0, y - spacing.md), animated: true });
+        pendingScrollIdRef.current = null;
+      }
+    }));
+  }, [openExerciseId]);
+
+  const handleBlockLayout = useCallback((exerciseId: string, y: number) => {
+    blockPositionsRef.current[exerciseId] = y;
+    if (pendingScrollIdRef.current === exerciseId) {
+      scrollRef.current?.scrollTo({ y: Math.max(0, y - spacing.md), animated: true });
+      pendingScrollIdRef.current = null;
+    }
+  }, []);
+
+  const applyExerciseOrder = useCallback((orderedBlocks: ExerciseBlock[]) => {
+    const workout = workoutRef.current;
+    if (!workout) return;
+    const blocks = blocksRef.current;
+    const order = orderedBlocks.map(block => block.exercise.id);
+    const byId = new Map(blocks.map(block => [block.exercise.id, block]));
+    if (order.length !== blocks.length || new Set(order).size !== blocks.length || order.some(id => !byId.has(id))) return;
+    // The drag gesture can outlive a set or note update. Only take the order from its snapshot.
+    const next = normalizeExerciseOrder(order.map(id => byId.get(id)!));
+    if (next.every((block, index) => block.exercise.id === blocks[index].exercise.id)) return;
+    const activeId = blocks[lastActiveBlockRef.current]?.exercise.id;
+    lastActiveBlockRef.current = Math.max(0, next.findIndex(block => block.exercise.id === activeId));
+    blocksRef.current = next;
+    setExerciseBlocks(next);
+    stampExerciseOrder(workout.id, setOrderEntries(next)).catch(e => Sentry.captureException(e));
+    syncWidgetState(next);
+  }, [lastActiveBlockRef, setExerciseBlocks, syncWidgetState]);
+
+  const handleMoveExercise = useCallback((exerciseId: string, delta: number) => {
+    const blocks = blocksRef.current;
+    const index = blocks.findIndex(block => block.exercise.id === exerciseId);
+    if (index < 0) return;
+    applyExerciseOrder(moveExercise(blocks, exerciseId, index + delta));
+  }, [applyExerciseOrder]);
+
+  const renderWorkoutOrderItem = useCallback(({ item, getIndex, drag, isActive }: RenderItemParams<ExerciseBlock>) => {
+    const index = getIndex() ?? 0;
+    return <ScaleDecorator>
+      <View style={[styles.workoutOrderItem, isActive && styles.workoutOrderItemActive]} testID={`workout-order-row-${index}`}>
+        <TouchableOpacity style={styles.workoutOrderDrag} onLongPress={drag} delayLongPress={150}
+          accessibilityRole="button" accessibilityLabel={`Drag ${item.exercise.name} to reorder`} testID={`drag-workout-order-${index}`}>
+          <Ionicons name="reorder-three" size={24} color={colors.textSecondary} />
+        </TouchableOpacity>
+        <Text style={styles.workoutOrderName} numberOfLines={2}>{item.exercise.name}</Text>
+        {([-1, 1] as const).map(delta => {
+          const disabled = delta < 0 ? index === 0 : index === exerciseBlocks.length - 1;
+          return <TouchableOpacity key={delta} style={styles.workoutOrderMove} disabled={disabled}
+            onPress={() => handleMoveExercise(item.exercise.id, delta)}
+            accessibilityRole="button" accessibilityLabel={`Move ${item.exercise.name} ${delta < 0 ? 'up' : 'down'}`}
+            accessibilityState={{ disabled }} testID={`workout-order-${delta < 0 ? 'up' : 'down'}-${index}`}>
+            <Ionicons name={delta < 0 ? 'chevron-up' : 'chevron-down'} size={22} color={disabled ? colors.border : colors.text} />
+          </TouchableOpacity>;
+        })}
+      </View>
+    </ScaleDecorator>;
+  }, [exerciseBlocks.length, handleMoveExercise]);
 
   // Update exercise blocks when notes change in detail modal
   const handleExerciseUpdated = useCallback((updated: ExerciseWithNotes) => {
@@ -153,10 +309,12 @@ export default function WorkoutScreen() {
 
   // Cleanup on unmount: flush pending writes
   useEffect(() => {
-    return () => {
-      flushPendingSetWrites();
-      flushPendingNotes();
+    const flush = () => {
+      flushPendingSetWrites().catch(e => Sentry.captureException(e));
+      flushPendingNotes().catch(e => Sentry.captureException(e));
     };
+    const subscription = AppState.addEventListener('change', state => { if (state !== 'active') flush(); });
+    return () => { subscription.remove(); flush(); };
   }, []);
 
   // ─── Memoized values ───
@@ -167,8 +325,9 @@ export default function WorkoutScreen() {
   }), [exerciseBlocks]);
 
   const filteredExercises = useMemo(
-    () => filterExercises(lifecycle.availableExercises, lifecycle.exerciseSearch),
-    [lifecycle.availableExercises, lifecycle.exerciseSearch],
+    () => filterExercises(lifecycle.availableExercises, lifecycle.exerciseSearch)
+      .filter(exercise => !exerciseBlocks.some(block => block.exercise.id === exercise.id)),
+    [lifecycle.availableExercises, lifecycle.exerciseSearch, exerciseBlocks],
   );
 
   // Pre-compute per-block validation error keys for O(1) areEqual comparison
@@ -210,19 +369,16 @@ export default function WorkoutScreen() {
   if (!lifecycle.activeWorkout) {
     return (
       <>
-        <NoActiveWorkout templates={lifecycle.templates} upcomingWorkout={lifecycle.upcomingWorkout} onStartTemplate={lifecycle.handleTemplatePress} onStartEmpty={lifecycle.handleStartEmpty} onStartUpcoming={lifecycle.handleStartFromUpcoming} startingTemplateId={lifecycle.startingTemplateId} lastPerformed={lifecycle.lastPerformed} />
+        <NoActiveWorkout templates={lifecycle.templates} upcomingWorkout={lifecycle.upcomingWorkout} onStartTemplate={lifecycle.handleTemplatePress} onStartEmpty={lifecycle.handleStartEmpty} onStartUpcoming={lifecycle.handleStartFromUpcoming} startingTemplateId={lifecycle.startingTemplateId} lastPerformed={lifecycle.lastPerformed} {...{ onOpenRoutines, onOpenAccount }} />
         <Modal
           visible={!!lifecycle.previewTemplate}
           transparent
           animationType="fade"
           onRequestClose={() => lifecycle.setPreviewTemplate(null)}
         >
-          <TouchableOpacity
-            style={modalStyles.overlay}
-            activeOpacity={1}
-            onPress={() => lifecycle.setPreviewTemplate(null)}
-          >
-            <TouchableOpacity activeOpacity={1} style={[modalStyles.card, { maxHeight: '70%' }]}>
+          <View style={modalStyles.overlay}>
+            <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={() => lifecycle.setPreviewTemplate(null)} />
+            <View accessibilityViewIsModal style={[modalStyles.card, { maxHeight: '70%' }]}>
               <Text style={modalStyles.title}>{lifecycle.previewTemplate?.name}</Text>
 
               {lifecycle.loadingPreview ? (
@@ -279,8 +435,8 @@ export default function WorkoutScreen() {
                   <Text style={modalStyles.confirmText}>Start Workout</Text>
                 </TouchableOpacity>
               </View>
-            </TouchableOpacity>
-          </TouchableOpacity>
+            </View>
+          </View>
         </Modal>
       </>
     );
@@ -291,23 +447,34 @@ export default function WorkoutScreen() {
       {/* Header */}
       <View style={styles.header}>
         <View style={styles.headerRow1}>
-          <TouchableOpacity onPress={lifecycle.handleCancelWorkout} hitSlop={HIT_SLOP_10} style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }} testID="cancel-workout-btn">
-            <Ionicons name="close" size={24} color={colors.textMuted} />
-          </TouchableOpacity>
           <Text style={styles.headerTitle} numberOfLines={1}>
             {lifecycle.templateName ?? 'Workout'}
           </Text>
-          <TouchableOpacity style={styles.finishBtn} onPress={lifecycle.handleFinish} testID="finish-workout-btn">
-            <Ionicons name="checkmark" size={16} color={colors.white} style={{ marginRight: 4 }} />
+          <TouchableOpacity style={styles.finishBtn} onPress={lifecycle.handleFinish} accessibilityRole="button" testID="finish-workout-btn">
             <Text style={styles.finishBtnText}>Finish</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={lifecycle.handleCancelWorkout} hitSlop={HIT_SLOP_10} style={styles.cancelBtn} accessibilityRole="button" accessibilityLabel="Cancel workout" testID="cancel-workout-btn">
+            <Ionicons name="close" size={22} color={colors.textSecondary} />
           </TouchableOpacity>
         </View>
         <View style={styles.headerRow2}>
           <View style={styles.timerRow}>
-            <Ionicons name="time-outline" size={16} color={colors.primary} style={{ marginRight: 4 }} />
+            <Ionicons name="time-outline" size={17} color={colors.textSecondary} style={{ marginRight: spacing.xs }} />
             {lifecycle.activeWorkout?.started_at && <ElapsedTimer startedAt={lifecycle.activeWorkout.started_at} />}
+            <Text style={styles.headerProgress}>  ·  </Text>
+            <Text style={styles.headerProgress} testID="sets-progress">{completedSetsCount}/{totalSetsCount} sets</Text>
           </View>
-          <Text style={styles.headerProgress} testID="sets-progress">{completedSetsCount}/{totalSetsCount} sets</Text>
+          <View style={styles.headerMeta}>
+            {isSampleProfile && <Text style={styles.headerProgress} testID="sample-active-workout">Sample</Text>}
+            {exerciseBlocks.length > 1 && <TouchableOpacity style={styles.openWorkoutOrder} onPress={() => setShowWorkoutOrder(true)}
+              accessibilityRole="button" accessibilityLabel="Reorder exercises" testID="open-workout-order">
+              <Ionicons name="reorder-three" size={19} color={colors.primary} />
+              <Text style={styles.openWorkoutOrderText}>Reorder</Text>
+            </TouchableOpacity>}
+          </View>
+        </View>
+        <View style={styles.progressTrack} accessibilityLabel={`${completedSetsCount} of ${totalSetsCount} sets complete`}>
+          <View style={[styles.progressFill, { width: `${totalSetsCount ? (completedSetsCount / totalSetsCount) * 100 : 0}%` }]} />
         </View>
       </View>
 
@@ -318,16 +485,21 @@ export default function WorkoutScreen() {
         </View>
       )}
 
-      <ScrollView style={styles.scrollView} contentContainerStyle={styles.scrollContent} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="always">
+      <ScrollView ref={scrollRef} style={styles.scrollView} contentContainerStyle={styles.scrollContent} automaticallyAdjustKeyboardInsets keyboardDismissMode="on-drag" keyboardShouldPersistTaps="always">
+        {exerciseBlocks.length === 0 && (
+          <Text style={styles.emptyWorkoutHint}>Add your first exercise to begin logging.</Text>
+        )}
         {exerciseBlocks.map((block, blockIdx) => (
           <ExerciseBlockItem
             key={block.exercise.id}
+            expanded={openExerciseId === block.exercise.id}
+            onToggleExpanded={handleToggleExercise}
+            onBlockLayout={handleBlockLayout}
             block={block}
             blockIdx={blockIdx}
-            upcomingTargets={lifecycle.upcomingTargets}
             blockErrorKey={blockErrorKeys[blockIdx] ?? ''}
             isPRSet={isPRSet}
-            onToggleRestTimer={handleToggleRestTimer}
+            onSaveRestDefault={saveExerciseRestDefault}
             onAdjustRest={handleAdjustExerciseRest}
             onCycleTag={handleCycleTag}
             onDeleteSet={handleDeleteSet}
@@ -341,23 +513,20 @@ export default function WorkoutScreen() {
           />
         ))}
 
-        {/* Add Exercise button */}
-        <TouchableOpacity style={styles.addExerciseBtn} onPress={lifecycle.handleOpenAddExercise} activeOpacity={0.7} testID="add-exercise-btn">
-          <Ionicons name="add-circle-outline" size={20} color={colors.primary} style={{ marginRight: spacing.sm }} />
-          <Text style={styles.addExerciseBtnText}>Add Exercise</Text>
+        <TouchableOpacity style={styles.addExerciseBtn} onPress={lifecycle.handleOpenAddExercise} accessibilityRole="button" testID="add-exercise-btn">
+          <Ionicons name="add" size={20} color={colors.primary} />
+          <Text style={styles.addExerciseBtnText}>Add exercise</Text>
         </TouchableOpacity>
-
         {/* Session Notes */}
         <View style={styles.sessionNotesSection}>
           <View style={styles.sessionNotesHeader}>
-            <Ionicons name="document-text-outline" size={16} color={colors.textMuted} style={{ marginRight: spacing.xs }} />
             <Text style={styles.sessionNotesLabel}>Session Notes</Text>
           </View>
           <TextInput
             style={styles.sessionNotesInput}
             value={lifecycle.workoutNotes}
             onChangeText={lifecycle.handleSessionNotesChange}
-            placeholder="Jot down thoughts about this session..."
+            placeholder="How did this session feel?"
             placeholderTextColor={colors.textMuted}
             multiline
             textAlignVertical="top"
@@ -367,28 +536,49 @@ export default function WorkoutScreen() {
 
       </ScrollView>
 
-      {/* Rest timer bar */}
       {isResting && currentEndTime > 0 && (
-        <RestTimerBar
-          endTime={currentEndTime}
-          totalSeconds={restTotal}
-          exerciseName={restExerciseName}
-          onAdjust={adjustRestTimer}
-          onDismiss={dismissRest}
-        />
+        <View style={styles.bottomDock}>
+          <RestTimerBar
+            endTime={currentEndTime}
+            totalSeconds={restTotal}
+            exerciseName={restExerciseName}
+            onAdjust={adjustRestTimer}
+            onDismiss={dismissRest}
+          />
+        </View>
       )}
+
+      <Modal visible={showWorkoutOrder} transparent animationType="slide" onRequestClose={() => setShowWorkoutOrder(false)}>
+        <GestureHandlerRootView style={styles.workoutOrderOverlay}>
+          <View style={styles.workoutOrderSheet}>
+            <View style={styles.workoutOrderHeader}>
+              <View style={styles.workoutOrderHeading}>
+                <Text style={styles.workoutOrderTitle}>Exercise order</Text>
+                <Text style={styles.workoutOrderHint}>Hold the handle to drag, or use the arrows.</Text>
+              </View>
+              <TouchableOpacity onPress={() => setShowWorkoutOrder(false)} style={styles.workoutOrderDone}
+                accessibilityRole="button" accessibilityLabel="Done reordering exercises" testID="done-workout-order">
+                <Text style={styles.workoutOrderDoneText}>Done</Text>
+              </TouchableOpacity>
+            </View>
+            <DraggableFlatList data={exerciseBlocks} keyExtractor={item => item.exercise.id}
+              renderItem={renderWorkoutOrderItem} onDragEnd={({ data }) => applyExerciseOrder(data)}
+              contentContainerStyle={styles.workoutOrderList} testID="workout-order-list" />
+          </View>
+        </GestureHandlerRootView>
+      </Modal>
 
       {/* Add exercise modal — lazy-mounted */}
       {lifecycle.showAddExercise && (
       <Modal visible transparent animationType="slide" onRequestClose={() => lifecycle.setShowAddExercise(false)}>
-        <View style={styles.addExerciseModal}>
+        <SafeAreaView edges={['top', 'bottom']} style={styles.addExerciseModal}>
           <View style={styles.addExerciseModalHeader}>
             <Text style={styles.addExerciseModalTitle}>Add Exercise</Text>
-            <TouchableOpacity onPress={() => lifecycle.setShowAddExercise(false)} style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}>
+            <TouchableOpacity onPress={() => lifecycle.setShowAddExercise(false)} accessibilityRole="button" accessibilityLabel="Close exercise picker" style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}>
               <Ionicons name="close" size={24} color={colors.text} />
             </TouchableOpacity>
           </View>
-          <View style={styles.addExerciseSearchContainer}>
+          {!lifecycle.showCreateInWorkout && <View style={styles.addExerciseSearchContainer}>
             <Ionicons name="search-outline" size={16} color={colors.textMuted} style={{ marginRight: spacing.sm }} />
             <TextInput
               style={styles.addExerciseSearchInput}
@@ -399,19 +589,25 @@ export default function WorkoutScreen() {
               autoFocus
               testID="exercise-search"
             />
-          </View>
+          </View>}
           <TouchableOpacity
             style={styles.createToggleInModal}
-            onPress={() => lifecycle.setShowCreateInWorkout(!lifecycle.showCreateInWorkout)}
+            accessibilityRole="button"
+            testID="workout-create-exercise"
+            accessibilityLabel={lifecycle.showCreateInWorkout ? 'Back to exercise list' : 'Create exercise'}
+            onPress={() => {
+              if (!lifecycle.showCreateInWorkout && !lifecycle.newExName) lifecycle.setNewExName(lifecycle.exerciseSearch.trim());
+              lifecycle.setShowCreateInWorkout(!lifecycle.showCreateInWorkout);
+            }}
           >
             <Ionicons name={lifecycle.showCreateInWorkout ? 'chevron-up' : 'add-circle-outline'} size={18} color={colors.primary} style={{ marginRight: spacing.sm }} />
             <Text style={styles.createToggleText}>
-              {lifecycle.showCreateInWorkout ? 'Hide Form' : 'Create New Exercise'}
+              {lifecycle.showCreateInWorkout ? 'Back to exercise list' : 'Create New Exercise'}
             </Text>
           </TouchableOpacity>
 
           {lifecycle.showCreateInWorkout && (
-            <ScrollView style={styles.createFormInModal} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
+            <ScrollView style={styles.createFormInModal} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>
               <Text style={styles.createLabel}>Name</Text>
               <TextInput
                 style={[styles.createInput, lifecycle.newExValidation ? { borderColor: colors.error } : null]}
@@ -420,21 +616,12 @@ export default function WorkoutScreen() {
                 placeholder='e.g. "Incline Dumbbell Press"'
                 placeholderTextColor={colors.textMuted}
                 testID="workout-exercise-name-input"
+                accessibilityLabel="Exercise name"
               />
               {lifecycle.newExValidation ? <Text style={styles.createErrorText}>{lifecycle.newExValidation}</Text> : null}
 
-              <Text style={styles.createLabel}>Type</Text>
-              <View style={styles.createChipRow}>
-                {EXERCISE_TYPE_OPTIONS_WITH_ICONS.map((t) => (
-                  <TouchableOpacity
-                    key={t.value}
-                    style={[styles.createChip, lifecycle.newExType === t.value && styles.createChipSelected]}
-                    onPress={() => lifecycle.setNewExType(t.value)}
-                  >
-                    <Text style={[styles.createChipText, lifecycle.newExType === t.value && styles.createChipTextSelected]}>{t.label}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
+              <Text style={styles.createLabel}>Equipment</Text>
+              <ExerciseEquipmentOptions value={lifecycle.newExType} onChange={lifecycle.setNewExType} />
 
               <Text style={styles.createLabel}>Muscle Groups</Text>
               <View style={styles.createChipRow}>
@@ -443,6 +630,7 @@ export default function WorkoutScreen() {
                   return (
                     <TouchableOpacity
                       key={mg}
+                      accessibilityRole="checkbox" accessibilityLabel={mg} accessibilityState={{ checked: sel }}
                       style={[styles.createChip, sel && styles.createChipSelected]}
                       onPress={() => lifecycle.setNewExMuscles((prev) => sel ? prev.filter(m => m !== mg) : [...prev, mg])}
                     >
@@ -462,15 +650,16 @@ export default function WorkoutScreen() {
                 multiline
               />
 
-              <TouchableOpacity style={styles.createSaveBtn} onPress={lifecycle.handleCreateAndAddExercise}>
-                <Ionicons name="checkmark-circle" size={18} color={colors.white} style={{ marginRight: spacing.sm }} />
+              <TouchableOpacity style={styles.createSaveBtn} onPress={lifecycle.handleCreateAndAddExercise} accessibilityRole="button" accessibilityLabel="Save and add to workout" testID="workout-save-exercise">
+                <Ionicons name="checkmark-circle" size={18} color={colors.background} style={{ marginRight: spacing.sm }} />
                 <Text style={styles.createSaveBtnText}>Save & Add to Workout</Text>
               </TouchableOpacity>
             </ScrollView>
           )}
 
-          <FlatList
+          {!lifecycle.showCreateInWorkout && <FlatList
             data={filteredExercises}
+            ListEmptyComponent={<Text style={[styles.emptyWorkoutHint, { paddingHorizontal: spacing.md }]}>{lifecycle.exerciseSearch.trim() ? 'No matching exercises.' : 'No more exercises to add. Create an exercise to continue.'}</Text>}
             keyExtractor={(item) => item.id}
             style={{ flex: 1 }}
             keyboardShouldPersistTaps="handled"
@@ -483,20 +672,21 @@ export default function WorkoutScreen() {
               >
                 <Text style={styles.addExerciseItemName}>{e.name}</Text>
                 <Text style={styles.addExerciseItemMeta}>
-                  {e.type} · {e.muscle_groups.join(', ') || 'No muscles set'}
+                  {exerciseEquipmentLabel(e)} · {e.muscle_groups.join(', ') || 'No muscles set'}
                 </Text>
               </TouchableOpacity>
             )}
-          />
-        </View>
+          />}
+        </SafeAreaView>
       </Modal>
       )}
 
       {/* Finish confirmation modal — lazy-mounted */}
       {lifecycle.showFinishModal && (
       <Modal visible transparent animationType="fade" onRequestClose={() => lifecycle.setShowFinishModal(false)}>
-        <TouchableOpacity style={modalStyles.overlay} activeOpacity={1} onPress={() => lifecycle.setShowFinishModal(false)}>
-          <TouchableOpacity activeOpacity={1} style={modalStyles.card}>
+        <View style={modalStyles.overlay}>
+          <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={() => lifecycle.setShowFinishModal(false)} />
+          <View accessibilityViewIsModal style={modalStyles.card}>
             <Text style={modalStyles.title}>Finish Workout</Text>
             <Text style={modalStyles.subtitle}>
               {completedSetsCount} of {totalSetsCount} sets completed. Finish this workout?
@@ -505,12 +695,12 @@ export default function WorkoutScreen() {
               <TouchableOpacity onPress={() => lifecycle.setShowFinishModal(false)} style={modalStyles.cancelBtn}>
                 <Text style={modalStyles.cancelText}>Cancel</Text>
               </TouchableOpacity>
-              <TouchableOpacity onPress={lifecycle.confirmFinish} style={[modalStyles.confirmBtn, { backgroundColor: colors.error }]}>
+              <TouchableOpacity accessibilityRole="button" testID="confirm-finish-workout" onPress={lifecycle.confirmFinish} style={[modalStyles.confirmBtn, { backgroundColor: colors.primary }]}>
                 <Text style={modalStyles.confirmText}>Finish</Text>
               </TouchableOpacity>
             </View>
-          </TouchableOpacity>
-        </TouchableOpacity>
+          </View>
+        </View>
       </Modal>
       )}
 

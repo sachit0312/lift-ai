@@ -11,7 +11,7 @@ import { createMockExercise } from '../helpers/factories';
 jest.mock('../../services/database', () => ({
   addWorkoutSet: jest.fn().mockResolvedValue({ id: 'new-set' }),
   updateWorkoutSet: jest.fn().mockResolvedValue(undefined),
-  deleteWorkoutSet: jest.fn().mockResolvedValue(undefined),
+  deleteExerciseBlock: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock('../../utils/exerciseHistory', () => ({
@@ -32,7 +32,6 @@ function makeBlock(setIds: string[]): ExerciseBlock {
       rpe: '',
       tag: 'working',
       is_completed: false,
-      previous: null,
       exercise_order: 1,
     })),
     lastTime: null,
@@ -92,8 +91,7 @@ describe('Batch 2 Task 2: handleRemoveExercise cancels pending writes', () => {
     alertSpy.mockRestore();
 
     // deleteWorkoutSet should have been called for each set
-    expect(db.deleteWorkoutSet).toHaveBeenCalledWith('s1');
-    expect(db.deleteWorkoutSet).toHaveBeenCalledWith('s2');
+    expect(db.deleteExerciseBlock).toHaveBeenCalledWith('w1', 'ex-1');
     // updateWorkoutSet should NOT have been called with s1 (its pending write was cancelled)
     const updateCalls = (db.updateWorkoutSet as jest.Mock).mock.calls;
     expect(updateCalls.find(([id]) => id === 's1')).toBeUndefined();

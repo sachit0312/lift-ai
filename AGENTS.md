@@ -31,7 +31,7 @@ Expo React Native workout tracker with SQLite local storage, Supabase cloud sync
 
 ### Navigation and authentication
 
-- `src/navigation/RootNavigator.tsx` renders the auth or app navigator based on the Supabase session. `TabNavigator` contains a nested Templates stack.
+- `src/navigation/RootNavigator.tsx` renders the auth or app navigator based on the Supabase session. `TabNavigator` shows Train, Exercises and Progress. Train opens the Routines stack and Account. Preserve the internal Workout, Templates, History and Profile route IDs used by callers.
 - `src/contexts/AuthContext.tsx` keeps the Supabase callback synchronous, calls `setCurrentUserId()` on every auth event and initial rehydration, then runs serialized generation-checked reconciliation outside the auth lock.
 - The durable `liftai-local-data-owner` Secure Store marker proves restored-session ownership. Pre-marker upgrades may bootstrap only from one unique matching authenticated owner across owner-bearing SQLite rows; unknown, ambiguous, or mismatched ownership resets SQLite before strict sequential pulls. Same-account resumes preserve healthy local data.
 - On `SIGNED_OUT`, the database user becomes `local`. `authPhase` gates the root navigator until reconciliation succeeds; timeout or pull failure remains fail-closed, and only a reconciled generation may enable pushes or render app data.
@@ -40,6 +40,7 @@ Expo React Native workout tracker with SQLite local storage, Supabase cloud sync
 ### SQLite and data ownership
 
 - `src/services/database.ts` uses expo-sqlite async APIs with WAL and foreign keys enabled per connection. `DB_NAME` is `workout-enhanced.db`.
+- Sample mode selects `liftai-sample.db` for the lifetime of a JS runtime, disables cloud calls, and seeds examples transactionally. Entering, leaving, or resetting the sample reloads the app.
 - All transactions must use `runInTransaction(db, fn)`, which serializes them through a process-wide promise chain. Never call `db.withTransactionAsync` directly.
 - Nested transactions are rejected. If a caller is already inside a transaction, inline statements from helpers such as `clearLocalUpcomingWorkout`, `deleteWorkout`, or `deleteTemplate` instead of invoking the transactional helper.
 - `resetDatabase()` joins the transaction chain before close/delete/reopen, rejects retained stale connections, and serializes initialization through `dbInitPromise`. A failed file deletion must complete a verified empty fallback wipe or reject. `clearAllLocalData()` intentionally remains non-transactional because concurrent sync flows call it.
@@ -55,6 +56,8 @@ Expo React Native workout tracker with SQLite local storage, Supabase cloud sync
 - The push rescue step reassigns rows accidentally written as `local` to the authenticated user before session-filtered selects. It handles note primary-key collisions first and reports rescue failures without aborting the remaining push.
 - Pulls fetch network data before entering SQLite transactions. Exported pulls are deduplicated by operation, strictness, and session user; auth reconciliation uses strict variants that reject missing, errored, or mismatched sessions and runs them sequentially.
 - `pullExercisesAndTemplates()` handles global/custom exercises, user notes, templates, exercise ordering, warmups, rest values, and remote deletions. `pullWorkoutHistory()` converts Supabase booleans for SQLite. `pullUpcomingWorkout()` replaces the local upcoming plan.
+- Template membership, defaults, order, and whole-template deletions are journaled locally with the edit. Pending changes survive pulls and are cleared after cloud acknowledgement. The upgrade seeds missing pre-journal memberships once and preserves cloud defaults for existing rows.
+- Each exercise note field has its own local revision. Push only dirty fields, preserve them on pull, and acknowledge only the revision sent. Legacy note rows can seed missing cloud rows without overwriting newer coach notes.
 - Schema changes referenced by sync or MCP must be migrated in both Supabase projects before code deployment: dev `gcpnqpqqwcwvyzoivolp`, prod `lgnkxjiqzsqiwrqrsxww`. Migration files live in `supabase/migrations/`.
 
 ### Workout implementation
@@ -62,21 +65,26 @@ Expo React Native workout tracker with SQLite local storage, Supabase cloud sync
 - `src/screens/WorkoutScreen.tsx` orchestrates hooks and renders the workout. State and mutations live in `src/hooks/useExerciseBlocks.ts`, `useSetCompletion.ts`, `useWorkoutLifecycle.ts`, `useRestTimer.ts`, `useWidgetBridge.ts`, and `useNotesDebounce.ts`.
 - Shared `workoutRef` and `blocksRef` are created by `WorkoutScreen` and passed into hooks. Lifecycle operations that must observe the latest edits read the refs, not stale render closures.
 - Set input writes are debounced 300 ms per set ID, flushed on finish/unmount, and cleared on cancel. Checkbox completion persists immediately.
-- Completing a set requires weight and reps. Empty values auto-fill from upcoming targets first, then the previous session. Target RPE may auto-fill; warmup and failure sets display no RPE.
+- Completing a set requires weight and reps. Empty values auto-fill from upcoming targets first, then the previous session. The RPE picker offers 7–10. Warmups omit RPE and failure sets show 10. SQLite remembers the previous working or drop tag so correcting RPE works after relaunch.
+- Logging a missed set preserves the running timer and its owner. The exercise card adjusts the duration for future rests. Saving a default writes a device-local, profile-scoped preference that takes precedence when starting future workouts.
 - Set tags cycle `working -> warmup -> failure -> drop`. Long-press or swipe left deletes a set.
-- The first completion on an out-of-position exercise may auto-reorder it. Persist reordered `exercise_order`; use exercise IDs, not stale block indexes, for post-reorder updates.
+- An exercise can be moved manually at any time. First completion places a new exercise after earlier exercises already started. Persist performed order separately from programmed order and resolve edits by exercise and set IDs after moves.
+- Drag and arrow controls share the same reorder handler. Apply an ordered list of exercise IDs to the latest blocks. SQLite stamps every set belonging to the affected exercises so a concurrent append inherits the move.
 - PR detection uses `calculateE1RM()` and confidence-gated thresholds. `currentBestE1RMRef` stays synchronized during completion/uncompletion; `recomputeSessionBestE1RM()` prevents badge regressions after deleting or unchecking a PR set.
 - Starting from a plan stores `upcoming_workout_id`, ordered `planned_exercise_ids`, and target weight/reps/RPE. Persist planned IDs before asynchronously building blocks. User-added exercises do not mutate the original plan.
 - Every set in an exercise block shares its `exercise_order`. A newly added exercise uses `max(existing exercise_order) + 1`; a newly added set inherits the block order.
 - At finish, deduplicate planned exercise IDs, insert ghost rows for planned-but-skipped exercises, stamp performed order, and compute template set/order changes before clearing blocks.
 - Ghost rows use this sentinel: `programmed_order IS NOT NULL AND exercise_order = 0 AND is_completed = 0 AND reps = 0 AND weight = 0`. Do not identify them with `exercise_order IS NULL`.
+- A plan or template start remains hidden until all set rows, coach notes and initial rest settings are saved. SQLite discards abandoned initializing rows on reopen. Set predictions match tag and occurrence, and explicit targets take precedence.
+- Each chart uses the latest three to five qualifying sessions within 30 days. Estimated 1RM takes the strongest completed working or failure set of 1–10 reps. Volume includes higher-rep and drop sets and excludes warmups. Bodyweight exercises chart best reps and total reps. Older sessions remain accessible.
 - Session notes persist to `workouts.session_notes`. Machine-note editing uses the exercise-level notes table and must flush/cancel its debounce with the workout lifecycle.
 
 ### Live Activity
 
 - `src/services/liveActivity.ts` owns the persistent iOS Live Activity. Most exports are async; `stopRestTimerActivity` and `resetRestProgressBaseline` are synchronous.
 - Persist the activity ID in the App Group so a cold start adopts the existing activity. `startWorkoutActivity` must remain idempotent.
-- Rest updates take an absolute epoch-millisecond deadline. Never reconstruct it from remaining seconds during incidental syncs; doing so re-anchors the countdown and defeats deduplication.
+- Logging another set while an active rest timer is running preserves its owner and deadline. An explicit restart switches rest to the newly logged exercise. Rest updates take an absolute epoch-millisecond deadline. Never reconstruct it from remaining seconds during incidental syncs; doing so re-anchors the countdown and defeats deduplication.
+- The app saves the workout ID, resting exercise, rest session ID, and deadline in SQLite key-value storage (local storage on web). Cold launch restores an unexpired rest for the matching workout even when Live Activity is disabled.
 - While resting, incidental set/activity refreshes must preserve `currentEndTime`. `restingExerciseId` anchors both the displayed exercise name and set counter.
 - `currentMaxRestSeconds` is the progress denominator: set at rest start, grow on `+15s`, do not shrink on `-15s`, and do not restore it from disk.
 - Rest-completion notifications use the stable identifier `liftai-rest-complete`. Starting or adopting an activity after a dead JS process targets both the pending request and delivered card by that identifier, preserving unrelated app notifications. Notification operations are serialized, and cleanup rejections are reported to Sentry without skipping the other cleanup operation.
@@ -99,14 +107,16 @@ Expo React Native workout tracker with SQLite local storage, Supabase cloud sync
 - MCP can read/write `form_notes` through `user_exercise_notes`; it must never expose `machine_notes`.
 - Global exercise definitions are read-only, but each user may attach their own notes to any exercise.
 - Workout detail/history responses include planning order, targets, skipped exercises, reorder state, and persisted coach notes so planned-versus-actual analysis survives sync.
+- MCP plan replacement uses the service-role-only Postgres function in migration 016. Apply it before deploying the corresponding server version. A rejected replacement retains the prior plan.
 - When adding or changing MCP tools, update the sibling server and deploy/verify it with the repository's `deploy-mcp` skill.
 
 ## UI conventions
 
 - Minimum touch targets are 44x44 via `layout.touchMin`. Primary and secondary button heights use `layout.buttonHeight` and `layout.buttonHeightSm`.
 - Use `layout.screenPaddingH` for screen padding and 100 bottom padding where tab-bar clearance is required.
-- Text on colored buttons uses `colors.white`. Exercise type colors are weighted=primary, bodyweight=success, machine=warning, cable=accent.
-- Workout set rows have five columns: SET, LBS, REPS, RPE, checkbox. Previous values are gray placeholders; upcoming targets are purple placeholders.
+- Lime primary buttons use `colors.background` for labels. Exercise type colors are weighted=primary, bodyweight=success, machine=warning, cable=accent.
+- Workout set rows have five columns for set type, load, reps, RPE and completion. Suggested values use `colors.textMuted`. Completed rows are tinted by set type.
+- The five equipment labels map to the existing four storage types. An explicit choice uses a readable final equipment line in the exercise description. Older catalog entries infer equipment from their stored type and name.
 - Template detail uses optimistic inline steppers for warmup sets, working sets, and rest seconds, with rollback on persistence failure.
 
 ## Build and deployment
@@ -123,7 +133,7 @@ Expo React Native workout tracker with SQLite local storage, Supabase cloud sync
 - Jest uses `jest.config.js`, `jest.setup.js`, and native-service mocks in `src/__mocks__/`.
 - Run focused tests during iteration, then `npx tsc --noEmit` and the relevant complete suite before claiming completion.
 - From a worktree, do not pass a Jest ignore pattern matching `.worktrees/`; it also matches the worktree's own path and excludes every test.
-- Maestro flows live under `maestro/` and compose setup flows with `runFlow`. Checkbox completion is covered through React Native Testing Library because Maestro has an iOS TouchableOpacity-in-ScrollView limitation.
+- Maestro flows live under `maestro/` and compose setup flows with `runFlow`. Use the dedicated sample profile for Maestro checks. Scroll a set into view before tapping its checkbox and assert the logged count after the tap.
 
 ## Operational gotchas
 

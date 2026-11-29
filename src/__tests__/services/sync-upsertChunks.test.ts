@@ -36,6 +36,7 @@ jest.mock('../../services/database', () => ({
   }),
   getCurrentUserId: jest.fn().mockReturnValue('user-1'),
   isSyncReadyForGeneration: jest.fn().mockReturnValue(true),
+  runInTransaction: async (_db: unknown, callback: () => Promise<unknown>) => callback(),
   clearLocalUpcomingWorkout: jest.fn(),
 }));
 

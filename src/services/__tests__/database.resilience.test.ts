@@ -218,8 +218,7 @@ describe('clearAllLocalData', () => {
         return match ? match[1] : null;
       });
 
-    // Verify all 9 tables are cleared
-    expect(deleteCalls).toHaveLength(9);
+    expect(deleteCalls).toHaveLength(12);
 
     // Verify dependency order:
     // 1. upcoming_workout_sets before upcoming_workout_exercises before upcoming_workouts
@@ -234,10 +233,12 @@ describe('clearAllLocalData', () => {
     const wIdx = deleteCalls.indexOf('workouts');
     expect(wSetsIdx).toBeLessThan(wIdx);
 
-    // 3. template_exercises before templates
+    // 3. template links and pending changes before templates
     const teIdx = deleteCalls.indexOf('template_exercises');
     const tIdx = deleteCalls.indexOf('templates');
     expect(teIdx).toBeLessThan(tIdx);
+    expect(deleteCalls.indexOf('template_exercise_changes')).toBeLessThan(tIdx);
+    expect(deleteCalls).toContain('template_deletions');
 
     // 4. user_exercise_notes before exercises (notes depend on exercises)
     const unIdx = deleteCalls.indexOf('user_exercise_notes');
@@ -254,7 +255,10 @@ describe('clearAllLocalData', () => {
       'upcoming_workouts',
       'workout_sets',
       'workouts',
+      'template_exercise_changes',
+      'template_order_changes',
       'template_exercises',
+      'template_deletions',
       'templates',
       'user_exercise_notes',
       'exercises',
@@ -305,9 +309,15 @@ describe('FK pragma and transaction integrity', () => {
     expect(deleteCalls.indexOf('workout_sets')).toBeLessThan(deleteCalls.indexOf('workouts'));
   });
 
-  it('deleteTemplate wraps both deletes in a single transaction', async () => {
+  it('deleteTemplate queues the delete and detaches workouts in one transaction', async () => {
     await deleteTemplate('template-456');
     expect(__mockDb.withTransactionAsync).toHaveBeenCalledTimes(1);
+    expect(__mockDb.runAsync).toHaveBeenCalledWith(
+      'INSERT OR IGNORE INTO template_deletions (id) SELECT id FROM templates WHERE id = ?',
+      'template-456',
+    );
+    expect(__mockDb.runAsync).toHaveBeenCalledWith('UPDATE workouts SET template_id = NULL WHERE template_id = ?', 'template-456');
+    expect(__mockDb.runAsync).toHaveBeenCalledWith('UPDATE upcoming_workouts SET template_id = NULL WHERE template_id = ?', 'template-456');
 
     const deleteCalls = __mockDb.runAsync.mock.calls
       .filter((c: unknown[]) => typeof c[0] === 'string' && (c[0] as string).startsWith('DELETE FROM'))
@@ -403,7 +413,7 @@ describe('resetDatabase', () => {
     if (resetError) return;
 
     const clearedTables = __mockDb.runAsync.mock.calls
-      .filter((call: unknown[]) => typeof call[0] === 'string' && (call[0] as string).startsWith('DELETE FROM'))
+      .filter((call: unknown[]) => typeof call[0] === 'string' && /^DELETE FROM \w+\s*;?$/i.test(call[0]))
       .map((call: unknown[]) => (call[0] as string).match(/DELETE FROM (\w+)/)?.[1]);
 
     expect(clearedTables).toEqual([
@@ -412,12 +422,18 @@ describe('resetDatabase', () => {
       'upcoming_workouts',
       'workout_sets',
       'workouts',
+      'template_exercise_changes',
+      'template_order_changes',
       'template_exercises',
+      'template_deletions',
       'templates',
       'user_exercise_notes',
       'exercises',
     ]);
     expect(__mockDb.getFirstAsync).toHaveBeenCalledWith('PRAGMA quick_check(1)');
+    expect(__mockDb.getFirstAsync).toHaveBeenCalledWith('SELECT COUNT(*) AS count FROM template_exercise_changes');
+    expect(__mockDb.getFirstAsync).toHaveBeenCalledWith('SELECT COUNT(*) AS count FROM template_order_changes');
+    expect(__mockDb.getFirstAsync).toHaveBeenCalledWith('SELECT COUNT(*) AS count FROM template_deletions');
     expect(__mockDb.getFirstAsync).toHaveBeenCalledWith('SELECT COUNT(*) AS count FROM exercises');
   });
 });

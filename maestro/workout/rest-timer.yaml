@@ -1,36 +1,23 @@
 appId: com.sachitgoyal.liftai
 ---
-# Rest timer: toggle on/off, adjust time, verify display
-
-- runFlow: ../workout/start-empty.yaml
-
-# Search and select Bench Press
+- runFlow: start-empty.yaml
 - tapOn:
-    id: "exercise-search"
-- inputText: "Bench"
-- hideKeyboard
+    id: exercise-search
+- inputText: Bench
 - tapOn:
-    id: "exercise-item-Bench-Press"
-
-# Wait for exercise block to appear
-- waitForAnimationToEnd
-
-# Verify rest timer is visible and enabled (shows time, not "Off")
-- assertVisible:
-    id: "rest-timer-toggle-0"
-
-# Tap to toggle rest timer off
+    id: exercise-item-Bench-Press
+- extendedWaitUntil:
+    visible:
+      id: weight-0-0
+    timeout: 10000
+- scrollUntilVisible:
+    element:
+      text: Add 15 seconds to Bench Press rest
+    direction: DOWN
+    centerElement: true
+- tapOn: Add 15 seconds to Bench Press rest
 - tapOn:
-    id: "rest-timer-toggle-0"
-
-# Verify it shows "Off"
-- assertVisible:
-    text: "Off"
-
-# Tap to toggle back on
-- tapOn:
-    id: "rest-timer-toggle-0"
-
-# Verify "Off" is no longer shown (timer is back on)
+    id: save-rest-default-0
 - assertNotVisible:
-    text: "Off"
+    id: save-rest-default-0
+- runFlow: ../setup/discard-active.yaml

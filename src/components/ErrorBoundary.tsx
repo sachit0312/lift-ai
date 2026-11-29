@@ -110,6 +110,6 @@ const styles = StyleSheet.create({
   buttonText: {
     fontSize: fontSize.md,
     fontWeight: fontWeight.semibold,
-    color: colors.white,
+    color: colors.background,
   },
 });

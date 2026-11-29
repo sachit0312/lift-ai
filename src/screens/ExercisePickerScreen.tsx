@@ -9,40 +9,13 @@ import { useFocusEffect, useNavigation, useRoute } from '@react-navigation/nativ
 import type { NativeStackNavigationProp, NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { TemplatesStackParamList } from '../navigation/TabNavigator';
 import { colors, spacing, fontSize, fontWeight, borderRadius, layout, chipStyles } from '../theme';
-import { exerciseTypeColor } from '../utils/exerciseTypeColor';
 import { filterExercises } from '../utils/exerciseSearch';
-import { MUSCLE_GROUPS, EXERCISE_TYPE_OPTIONS_WITH_ICONS } from '../constants/exercise';
-import { getAllExercises, createExercise, addExerciseToTemplate, upsertExerciseNote } from '../services/database';
-import { pushTemplateExercise } from '../services/sync';
-
-/** Upper bound on the pre-navigation push, so a dead connection can't hang the screen. */
-const PUSH_TIMEOUT_MS = 8000;
-
-/** Resolves with the promise's value, or undefined if it outruns `ms`. Never rejects on
- *  timeout — the local write already succeeded, and a later full sync will catch up. */
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
-  return Promise.race([
-    promise,
-    new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), ms)),
-  ]);
-}
-
-/**
- * Tell the user when the row is saved locally but has NOT reached Supabase.
- *
- * This matters more than a normal sync hiccup: pullTemplates deletes any local
- * template_exercise that Supabase doesn't know about, so an un-pushed row will be removed
- * on the next WorkoutScreen focus. Swallowing the failed/timed-out result here would have
- * silently recreated the exact data-loss bug the targeted push exists to prevent.
- */
-function warnIfUnpushed(pushed: boolean | undefined) {
-  if (pushed) return;
-  Alert.alert(
-    'Saved locally',
-    "This exercise couldn't sync to the cloud yet. Reopen the template once you're back online to make sure it sticks.",
-  );
-}
-import type { Exercise, ExerciseType } from '../types/database';
+import { MUSCLE_GROUPS } from '../constants/exercise';
+import ExerciseEquipmentOptions from '../components/ExerciseEquipmentOptions';
+import { descriptionWithEquipment, exerciseEquipmentLabel, exerciseTypeForEquipment, getExerciseEquipment, type EquipmentType } from '../utils/exerciseEquipment';
+import { getAllExercises, createExercise, addExerciseToTemplate, getTemplateExercises, upsertExerciseNote } from '../services/database';
+import { syncTemplateExerciseChanges, fireAndForgetSync } from '../services/sync';
+import type { Exercise } from '../types/database';
 import * as Sentry from '@sentry/react-native';
 
 type RouteProp = NativeStackScreenProps<TemplatesStackParamList, 'ExercisePicker'>['route'];
@@ -57,28 +30,33 @@ export default function ExercisePickerScreen() {
   const [search, setSearch] = useState('');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const hasLoadedOnce = useRef(false);
 
   // New exercise form state
   const [newName, setNewName] = useState('');
-  const [newType, setNewType] = useState<ExerciseType>('weighted');
+  const [newEquipment, setNewEquipment] = useState<EquipmentType>('free_weights');
   const [newMuscles, setNewMuscles] = useState<string[]>([]);
   const [newExNotes, setNewExNotes] = useState('');
   const [validationError, setValidationError] = useState('');
-  /** True while a pick/create is writing + pushing, so the screen shows progress rather
-   *  than appearing frozen. The ref is the actual re-entrancy guard — state updates are
-   *  async, so a second tap can land before `saving` has re-rendered. */
+  /** The ref prevents a second tap before `saving` has re-rendered. */
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
-  /** goBack() now runs after an awaited network call, so the screen may already be gone —
-   *  popping then would pop whatever is on top of the stack instead of this screen. */
+  const equipmentTouchedRef = useRef(false);
+  // A note or membership write can fail after the definition is created. Retry
+  // the remaining steps against that ID instead of creating a duplicate.
+  const createdExerciseRef = useRef<Exercise | null>(null);
   const isMountedRef = useRef(true);
-  useEffect(() => () => { isMountedRef.current = false; }, []);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
 
   const loadExercises = useCallback(() => {
     if (!hasLoadedOnce.current) setLoading(true);
+    setLoadError(false);
     getAllExercises().then(setExercises)
-      .catch((e: unknown) => { if (__DEV__) console.error('Failed to load exercises', e); Sentry.captureException(e); })
+      .catch((e: unknown) => { if (__DEV__) console.error('Failed to load exercises', e); Sentry.captureException(e); setLoadError(true); })
       .finally(() => { setLoading(false); hasLoadedOnce.current = true; });
   }, []);
 
@@ -95,17 +73,8 @@ export default function ExercisePickerScreen() {
     savingRef.current = true;
     try {
       setSaving(true);
-      const added = await addExerciseToTemplate(templateId, exercise.id);
-      // Push BEFORE returning, not fire-and-forget. pullTemplates deletes any local
-      // template_exercise whose id isn't in Supabase, and the very next WorkoutScreen
-      // focus triggers that pull — so a row that hasn't been pushed yet gets silently
-      // deleted and the exercise vanishes from the template.
-      //
-      // Targeted push (3 rows) rather than syncToSupabase(), which would re-upload the
-      // entire finished-workout corpus just to persist this one row. Bounded so a dead
-      // connection can't leave the screen looking frozen.
-      const pushed = await withTimeout(pushTemplateExercise(added.id), PUSH_TIMEOUT_MS);
-      warnIfUnpushed(pushed);
+      await addExerciseToTemplate(templateId, exercise.id);
+      syncTemplateExerciseChanges().catch(e => Sentry.captureException(e));
       if (isMountedRef.current) navigation.goBack();
     } catch (e: unknown) {
       if (__DEV__) console.error('Failed to add exercise to template', e);
@@ -119,10 +88,25 @@ export default function ExercisePickerScreen() {
 
   const resetForm = () => {
     setNewName('');
-    setNewType('weighted');
+    setNewEquipment('free_weights');
+    equipmentTouchedRef.current = false;
     setNewMuscles([]);
     setNewExNotes('');
     setValidationError('');
+    createdExerciseRef.current = null;
+  };
+
+  const closeCreate = () => {
+    if (savingRef.current) return;
+    if (createdExerciseRef.current) {
+      Alert.alert('Exercise already created', 'It will remain in your library even if you leave without adding it to this routine.', [
+        { text: 'Keep editing', style: 'cancel' },
+        { text: 'Leave in library', onPress: () => { resetForm(); setShowCreateModal(false); loadExercises(); } },
+      ]);
+      return;
+    }
+    resetForm();
+    setShowCreateModal(false);
   };
 
   const handleCreate = async () => {
@@ -130,33 +114,47 @@ export default function ExercisePickerScreen() {
       setValidationError('Exercise name is required');
       return;
     }
+    if (newMuscles.length === 0) {
+      setValidationError('Choose at least one muscle group');
+      return;
+    }
     setValidationError('');
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     try {
-      const exercise = await createExercise({
+      const exercise = createdExerciseRef.current ?? await createExercise({
         name: newName.trim(),
-        type: newType,
+        type: exerciseTypeForEquipment(newEquipment),
         muscle_groups: newMuscles,
         training_goal: 'hypertrophy',
-        description: '',
+        description: descriptionWithEquipment('', newEquipment),
       });
+      if (!createdExerciseRef.current) {
+        createdExerciseRef.current = exercise;
+        fireAndForgetSync();
+      }
       if (newExNotes.trim()) {
         await upsertExerciseNote(exercise.id, 'form_notes', newExNotes.trim());
       }
-      const added = await addExerciseToTemplate(templateId, exercise.id);
-      // Await the push for the same reason as handlePick. pushTemplateExercise handles the
-      // FK ordering here — the newly created custom exercise (and its form notes) go up
-      // before the template_exercise row that references it.
-      const pushed = await withTimeout(pushTemplateExercise(added.id), PUSH_TIMEOUT_MS);
-      warnIfUnpushed(pushed);
+      const membership = await getTemplateExercises(templateId);
+      if (!membership.some(row => row.exercise_id === exercise.id)) {
+        await addExerciseToTemplate(templateId, exercise.id);
+      }
+      fireAndForgetSync();
+      syncTemplateExerciseChanges().catch(e => Sentry.captureException(e));
+      resetForm();
       setShowCreateModal(false);
       if (isMountedRef.current) navigation.goBack();
     } catch (e: unknown) {
       if (__DEV__) console.error('Failed to create exercise', e);
       Sentry.captureException(e);
-      Alert.alert('Error', 'Failed to create exercise. Please try again.');
+      Alert.alert(
+        createdExerciseRef.current ? 'Exercise created' : 'Couldn’t create exercise',
+        createdExerciseRef.current
+          ? 'It was saved to your library but not fully added to this routine. Try again to finish adding it.'
+          : 'Your exercise was not saved. Try again.',
+      );
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -164,18 +162,12 @@ export default function ExercisePickerScreen() {
   };
 
   const renderItem = useCallback(({ item }: { item: Exercise }) => (
-    <TouchableOpacity style={styles.card} onPress={() => handlePick(item)} activeOpacity={0.7}>
+    <TouchableOpacity style={styles.card} onPress={() => handlePick(item)} activeOpacity={0.7} accessibilityRole="button" accessibilityLabel={`Add ${item.name} to routine`}>
       <View style={styles.cardContent}>
-        <View style={styles.cardTop}>
-          <Text style={styles.exerciseName}>{item.name}</Text>
-          <View style={[styles.badge, { backgroundColor: exerciseTypeColor(item.type) + '20' }]}>
-            <Text style={[styles.badgeText, { color: exerciseTypeColor(item.type) }]}>{item.type}</Text>
-          </View>
-        </View>
-        {item.muscle_groups.length > 0 && (
-          <Text style={styles.muscles}>{item.muscle_groups.join(', ')}</Text>
-        )}
+        <Text style={styles.exerciseName}>{item.name}</Text>
+        <Text style={styles.muscles}>{exerciseEquipmentLabel(item)}{item.muscle_groups.length > 0 ? ` · ${item.muscle_groups.join(', ')}` : ''}</Text>
       </View>
+      <Ionicons name="add" size={22} color={colors.primary} style={styles.rowIcon} />
     </TouchableOpacity>
   ), [handlePick]);
 
@@ -185,54 +177,45 @@ export default function ExercisePickerScreen() {
       animationType="slide"
       testID="create-exercise-modal"
       // Ignore hardware/back dismissal mid-save for the same reason the buttons are disabled.
-      onRequestClose={() => { if (!saving) setShowCreateModal(false); }}
+      onRequestClose={closeCreate}
     >
       <SafeAreaView style={styles.createModalContainer}>
         <View style={styles.createModalHeader}>
           <TouchableOpacity
-            onPress={() => { resetForm(); setShowCreateModal(false); }}
+            onPress={closeCreate}
             disabled={saving}
+            style={styles.closeButton}
+            accessibilityRole="button"
+            accessibilityLabel="Close create exercise"
           >
             <Ionicons name="close" size={24} color={saving ? colors.textMuted : colors.text} />
           </TouchableOpacity>
           <Text style={styles.createModalTitle}>Create Exercise</Text>
           <View style={{ width: 24 }} />
         </View>
-        <ScrollView style={styles.createModalBody} keyboardShouldPersistTaps="handled">
+        <ScrollView style={styles.createModalBody} automaticallyAdjustKeyboardInsets keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">
           <Text style={styles.label}>Name</Text>
           <TextInput
             style={[styles.input, validationError ? styles.inputError : null]}
             value={newName}
-            onChangeText={(v) => { setNewName(v); setValidationError(''); }}
+            onChangeText={(v) => {
+              setNewName(v);
+              if (!equipmentTouchedRef.current) setNewEquipment(getExerciseEquipment({ name: v, type: 'weighted', description: '' }));
+              setValidationError('');
+            }}
+            editable={!createdExerciseRef.current}
+            maxLength={60}
+            autoCorrect={false}
             placeholder='e.g. "Incline Dumbbell Press"'
             placeholderTextColor={colors.textMuted}
             returnKeyType="done"
             onSubmitEditing={() => Keyboard.dismiss()}
             testID="exercise-name-input"
           />
-          {validationError ? <Text style={styles.errorText}>{validationError}</Text> : null}
+          {validationError === 'Exercise name is required' ? <Text style={styles.errorText}>{validationError}</Text> : null}
 
-          <Text style={styles.label}>Type</Text>
-          <View style={[chipStyles.typeGrid, { marginTop: spacing.xs }]}>
-            {EXERCISE_TYPE_OPTIONS_WITH_ICONS.map((t) => (
-              <TouchableOpacity
-                key={t.value}
-                style={[
-                  chipStyles.typeChip,
-                  newType === t.value && { backgroundColor: exerciseTypeColor(t.value), borderColor: exerciseTypeColor(t.value) },
-                ]}
-                onPress={() => setNewType(t.value)}
-              >
-                <Ionicons
-                  name={t.icon}
-                  size={14}
-                  color={newType === t.value ? colors.white : colors.textSecondary}
-                  style={{ marginRight: 4 }}
-                />
-                <Text style={[chipStyles.chipText, newType === t.value && chipStyles.chipTextActive]}>{t.label}</Text>
-              </TouchableOpacity>
-            ))}
-          </View>
+          <Text style={styles.label}>Equipment</Text>
+          <ExerciseEquipmentOptions value={newEquipment} onChange={value => { equipmentTouchedRef.current = true; setNewEquipment(value); }} disabled={!!createdExerciseRef.current} />
 
           <Text style={styles.label}>Muscle Groups</Text>
           <View style={[chipStyles.muscleGrid, { marginTop: spacing.xs }]}>
@@ -245,20 +228,27 @@ export default function ExercisePickerScreen() {
                   style={[
                     chipStyles.muscleChip,
                     selected && chipStyles.muscleChipSelected,
+                    createdExerciseRef.current && styles.lockedOption,
                   ]}
-                  onPress={() =>
+                  onPress={() => {
+                    setValidationError('');
                     setNewMuscles((prev) =>
                       selected ? prev.filter((m) => m !== mg) : [...prev, mg],
-                    )
-                  }
+                    );
+                  }}
+                  disabled={!!createdExerciseRef.current}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: selected, disabled: !!createdExerciseRef.current }}
                 >
-                  <Text style={[chipStyles.chipText, selected && chipStyles.chipTextActive]}>
+                  <Text style={[chipStyles.chipText, selected && styles.selectedOptionText]}>
                     {mg}
                   </Text>
                 </TouchableOpacity>
               );
             })}
           </View>
+
+          {validationError === 'Choose at least one muscle group' ? <Text style={styles.errorText}>{validationError}</Text> : null}
 
           <Text style={styles.label}>Form Notes (optional)</Text>
           <TextInput
@@ -284,16 +274,16 @@ export default function ExercisePickerScreen() {
             testID="save-exercise-btn"
           >
             {saving ? (
-              <ActivityIndicator color={colors.white} style={{ marginRight: spacing.sm }} />
+              <ActivityIndicator color={colors.background} style={{ marginRight: spacing.sm }} />
             ) : (
-              <Ionicons name="checkmark-circle" size={18} color={colors.white} style={{ marginRight: spacing.sm }} />
+              <Ionicons name="checkmark-circle" size={18} color={colors.background} style={{ marginRight: spacing.sm }} />
             )}
-            <Text style={styles.saveBtnText}>{saving ? 'Saving…' : 'Save & Add to Template'}</Text>
+            <Text style={styles.saveBtnText}>{saving ? 'Saving…' : 'Save and add to routine'}</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
             style={[styles.cancelBtn, saving && styles.btnDisabled]}
-            onPress={() => { resetForm(); setShowCreateModal(false); }}
+            onPress={closeCreate}
             activeOpacity={0.8}
             disabled={saving}
           >
@@ -322,9 +312,11 @@ export default function ExercisePickerScreen() {
           onChangeText={setSearch}
           placeholder="Search by name or muscle group..."
           placeholderTextColor={colors.textMuted}
+          accessibilityLabel="Search exercises to add"
+          testID="picker-exercise-search"
         />
         {search.length > 0 && (
-          <TouchableOpacity onPress={() => setSearch('')} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+          <TouchableOpacity onPress={() => setSearch('')} style={styles.clearSearch} accessibilityRole="button" accessibilityLabel="Clear exercise search">
             <Ionicons name="close-circle" size={18} color={colors.textMuted} />
           </TouchableOpacity>
         )}
@@ -332,13 +324,27 @@ export default function ExercisePickerScreen() {
 
       <TouchableOpacity
         style={styles.createToggle}
-        onPress={() => setShowCreateModal(true)}
+        onPress={() => {
+          const name = filtered.length === 0 ? search.trim() : '';
+          equipmentTouchedRef.current = false;
+          setNewName(name);
+          setNewEquipment(getExerciseEquipment({ name, type: 'weighted', description: '' }));
+          setShowCreateModal(true);
+        }}
         activeOpacity={0.7}
         testID="create-exercise-toggle"
+        accessibilityRole="button"
       >
-        <Ionicons name="add-circle-outline" size={18} color={colors.primary} style={{ marginRight: spacing.sm }} />
-        <Text style={styles.createToggleText}>Create New Exercise</Text>
+        <Ionicons name="add" size={19} color={colors.primary} style={{ marginRight: spacing.sm }} />
+        <Text style={styles.createToggleText}>Create exercise</Text>
       </TouchableOpacity>
+
+      {loadError && exercises.length > 0 ? (
+        <View style={styles.loadErrorRow}>
+          <Text style={styles.emptyHint}>Couldn’t refresh exercises.</Text>
+          <TouchableOpacity style={styles.retryButton} onPress={loadExercises} accessibilityRole="button" testID="retry-exercise-picker"><Text style={styles.retryText}>Retry</Text></TouchableOpacity>
+        </View>
+      ) : null}
 
       <FlatList
         data={filtered}
@@ -349,10 +355,11 @@ export default function ExercisePickerScreen() {
         keyboardDismissMode="on-drag"
         ListEmptyComponent={
           <View style={styles.emptyState}>
-            <Ionicons name="search" size={48} color={colors.textMuted} />
             <Text style={styles.empty}>
-              {search ? 'No exercises match your search.' : 'No exercises yet. Create one above.'}
+              {loadError ? 'Couldn’t load exercises' : search ? 'No matching exercises' : 'No exercises yet'}
             </Text>
+            <Text style={styles.emptyHint}>{loadError ? 'Try again to see your library.' : search ? 'Create a new exercise with this name or try another search.' : 'Create the first exercise for this routine.'}</Text>
+            {loadError ? <TouchableOpacity style={styles.retryButton} onPress={loadExercises} accessibilityRole="button" testID="retry-exercise-picker"><Text style={styles.retryText}>Retry</Text></TouchableOpacity> : null}
           </View>
         }
       />
@@ -372,6 +379,10 @@ export default function ExercisePickerScreen() {
 }
 
 const styles = StyleSheet.create({
+  selectedOptionText: { color: colors.background },
+  lockedOption: { opacity: 0.7 },
+  closeButton: { width: layout.touchMin, height: layout.touchMin, alignItems: 'center', justifyContent: 'center' },
+  clearSearch: { width: layout.touchMin, height: layout.touchMin, alignItems: 'center', justifyContent: 'center' },
   container: {
     flex: 1,
     backgroundColor: colors.background,
@@ -394,8 +405,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: colors.surface,
-    borderRadius: borderRadius.lg,
-    margin: spacing.md,
+    borderRadius: borderRadius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    marginHorizontal: layout.screenPaddingH,
+    marginTop: spacing.lg,
     marginBottom: 0,
     paddingHorizontal: spacing.md,
   },
@@ -411,10 +425,11 @@ const styles = StyleSheet.create({
   createToggle: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    margin: spacing.md,
+    justifyContent: 'flex-start',
+    marginHorizontal: layout.screenPaddingH,
+    marginTop: spacing.sm,
     marginBottom: spacing.sm,
-    padding: spacing.sm,
+    minHeight: layout.touchMin,
   },
   createToggleText: {
     color: colors.primary,
@@ -480,7 +495,7 @@ const styles = StyleSheet.create({
     marginTop: spacing.lg,
   },
   saveBtnText: {
-    color: colors.white,
+    color: colors.background,
     fontSize: fontSize.md,
     fontWeight: fontWeight.semibold,
   },
@@ -494,21 +509,21 @@ const styles = StyleSheet.create({
     fontSize: fontSize.md,
   },
   list: {
-    padding: spacing.md,
-    paddingBottom: 40,
+    paddingHorizontal: layout.screenPaddingH,
+    paddingBottom: 100,
   },
   card: {
-    backgroundColor: colors.surface,
-    borderRadius: borderRadius.lg,
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: layout.cardGap,
-    overflow: 'hidden',
+    minHeight: 64,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
   },
   cardContent: {
     flex: 1,
-    padding: spacing.md,
+    paddingVertical: spacing.md,
   },
+  rowIcon: { marginLeft: spacing.sm },
   cardTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -531,7 +546,7 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.semibold,
   },
   muscles: {
-    color: colors.textMuted,
+    color: colors.textSecondary,
     fontSize: fontSize.sm,
     marginTop: spacing.xs,
   },
@@ -540,9 +555,13 @@ const styles = StyleSheet.create({
     marginTop: spacing.xxl,
   },
   empty: {
-    color: colors.textSecondary,
-    fontSize: fontSize.md,
-    textAlign: 'center',
+    color: colors.text,
+    fontSize: fontSize.lg,
+    fontWeight: fontWeight.semibold,
     marginTop: spacing.md,
   },
+  emptyHint: { color: colors.textSecondary, fontSize: fontSize.sm, lineHeight: 20, textAlign: 'center', marginTop: spacing.xs },
+  retryButton: { minHeight: layout.touchMin, paddingHorizontal: spacing.md, justifyContent: 'center', marginTop: spacing.sm },
+  retryText: { color: colors.primary, fontSize: fontSize.md, fontWeight: fontWeight.semibold },
+  loadErrorRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: layout.screenPaddingH },
 });

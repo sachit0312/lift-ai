@@ -30,8 +30,9 @@ jest.mock('../../services/database', () => ({
 }));
 
 jest.mock('../../services/supabase', () => {
-  const inFn = jest.fn().mockReturnValue({ data: [], error: null });
-  const notFn = jest.fn().mockReturnValue({ in: inFn });
+  const inFn = jest.fn().mockReturnValue({
+    order: () => ({ limit: async () => ({ data: [], error: null, count: 0 }) }),
+  });
   const workoutPage = {
     data: [
       {

@@ -17,7 +17,6 @@ function makeSet(tag: LocalSet['tag'] = 'working'): LocalSet {
     rpe: '',
     tag,
     is_completed: false,
-    previous: null,
   };
 }
 

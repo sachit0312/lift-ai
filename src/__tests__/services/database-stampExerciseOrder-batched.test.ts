@@ -17,7 +17,7 @@ describe('Batch 6 Task 5: stampExerciseOrder batched UPDATE', () => {
     __mockDb.getFirstAsync.mockResolvedValue(null);
   });
 
-  it('issues exactly ONE UPDATE for N entries (CASE WHEN, not N separate UPDATEs)', async () => {
+  it('issues exactly ONE UPDATE for N entries', async () => {
     const entries = [
       { id: 's1', order: 1 },
       { id: 's2', order: 2 },
@@ -30,8 +30,7 @@ describe('Batch 6 Task 5: stampExerciseOrder batched UPDATE', () => {
       typeof call[0] === 'string' && /UPDATE workout_sets SET exercise_order/i.test(call[0] as string),
     );
     expect(updateCalls.length).toBe(1);
-    // The single statement should use CASE WHEN
-    expect(updateCalls[0][0]).toMatch(/CASE\s+id\s+WHEN/i);
+    expect(updateCalls[0][0]).toMatch(/GROUP BY s.exercise_id/i);
   });
 
   it('returns early without issuing any UPDATE on empty entries', async () => {
@@ -39,14 +38,13 @@ describe('Batch 6 Task 5: stampExerciseOrder batched UPDATE', () => {
     expect(__mockDb.runAsync).not.toHaveBeenCalled();
   });
 
-  it('binds each (id, order) pair correctly into the CASE WHEN', async () => {
+  it('binds each (id, order) pair and scopes both sides to the workout', async () => {
     await stampExerciseOrder('w1', [{ id: 's1', order: 1 }, { id: 's2', order: 2 }]);
     const call = __mockDb.runAsync.mock.calls.find((c: unknown[]) =>
       typeof c[0] === 'string' && /UPDATE workout_sets SET exercise_order/i.test(c[0] as string),
     );
     expect(call).toBeDefined();
-    // SQL is param 0; the rest are binds. For 2 entries: 2 (CASE WHEN ?) + 2 (THEN ?) + 2 (IN (?, ?)) + trailing workoutId.
-    expect(call!.slice(1)).toEqual(['s1', 1, 's2', 2, 's1', 's2', 'w1']);
+    expect(call!.slice(1)).toEqual(['s1', 1, 's2', 2, 'w1', 'w1']);
   });
 
   it('chunks input at MAX_PER_CHUNK = 300 (301 entries → 2 calls)', async () => {

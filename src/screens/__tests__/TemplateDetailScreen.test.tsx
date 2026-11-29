@@ -1,4 +1,5 @@
 import React from 'react';
+import { StyleSheet } from 'react-native';
 import { render, waitFor, fireEvent, act } from '@testing-library/react-native';
 
 jest.mock('../../services/database', () => ({
@@ -10,13 +11,14 @@ jest.mock('../../services/database', () => ({
 }));
 
 jest.mock('../../services/sync', () => ({
-  deleteTemplateExerciseFromSupabase: jest.fn().mockResolvedValue(undefined),
+  syncTemplateExerciseChanges: jest.fn().mockResolvedValue(undefined),
   fireAndForgetSync: jest.fn(),
 }));
 
 const mockNavigate = jest.fn();
+const mockParentNavigate = jest.fn();
 jest.mock('@react-navigation/native', () => ({
-  useNavigation: () => ({ goBack: jest.fn(), navigate: mockNavigate, setOptions: jest.fn() }),
+  useNavigation: () => ({ goBack: jest.fn(), navigate: mockNavigate, setOptions: jest.fn(), getParent: () => ({ navigate: mockParentNavigate }) }),
   useRoute: () => ({ params: { templateId: 'tmpl-1', templateName: 'Push Day' } }),
   useFocusEffect: (cb: Function) => {
     const mockReact = require('react');
@@ -26,7 +28,7 @@ jest.mock('@react-navigation/native', () => ({
 
 import TemplateDetailScreen from '../TemplateDetailScreen';
 import { getTemplateExercises, removeExerciseFromTemplate, updateTemplateExerciseDefaults } from '../../services/database';
-import { deleteTemplateExerciseFromSupabase } from '../../services/sync';
+import { syncTemplateExerciseChanges } from '../../services/sync';
 
 describe('TemplateDetailScreen', () => {
   beforeEach(() => {
@@ -88,6 +90,38 @@ describe('TemplateDetailScreen', () => {
 
     await waitFor(() => {
       expect(getByTestId('template-add-exercise-btn')).toBeTruthy();
+    });
+  });
+
+  it('keeps the rename input outside accessible backdrop buttons with one dim layer', async () => {
+    const view = render(<TemplateDetailScreen />);
+    await view.findByText('Push Day');
+    fireEvent.press(view.getByTestId('rename-routine-btn'));
+    const input = view.getByTestId('rename-routine-name-input');
+    expect(input.props.accessibilityLabel).toBe('Routine name');
+    let ancestor = input.parent;
+    while (ancestor) {
+      expect(ancestor.props.accessible).not.toBe(true);
+      ancestor = ancestor.parent;
+    }
+    const backdrop = view.getByTestId('rename-routine-backdrop');
+    expect(backdrop.props.accessible).toBe(false);
+    expect(StyleSheet.flatten(backdrop.props.style).backgroundColor).toBeUndefined();
+    fireEvent.press(backdrop);
+    expect(view.queryByTestId('rename-routine-name-input')).toBeNull();
+  });
+
+  it('starts a populated routine from its detail', async () => {
+    (getTemplateExercises as jest.Mock).mockResolvedValueOnce([{
+      id: 'te1', template_id: 'tmpl-1', exercise_id: 'ex1', order: 0,
+      default_sets: 3, warmup_sets: 0, rest_seconds: 120,
+      exercise: { id: 'ex1', name: 'Bench Press', type: 'weighted', muscle_groups: ['Chest'] },
+    }]);
+    const view = render(<TemplateDetailScreen />);
+    await view.findByText('Bench Press');
+    fireEvent.press(view.getByTestId('start-routine-btn'));
+    expect(mockParentNavigate).toHaveBeenCalledWith('Workout', {
+      startTemplate: { id: 'tmpl-1', requestId: expect.any(String) },
     });
   });
 
@@ -389,7 +423,7 @@ describe('TemplateDetailScreen', () => {
     expect(updateTemplateExerciseDefaults).not.toHaveBeenCalled();
   });
 
-  it('calls deleteTemplateExerciseFromSupabase when removing an exercise', async () => {
+  it('starts syncing pending changes after removing an exercise', async () => {
     // Mock Alert.alert to auto-press the "Remove" button
     const { Alert } = require('react-native');
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(
@@ -430,7 +464,7 @@ describe('TemplateDetailScreen', () => {
     });
 
     await waitFor(() => {
-      expect(deleteTemplateExerciseFromSupabase).toHaveBeenCalledWith('te1');
+      expect(syncTemplateExerciseChanges).toHaveBeenCalled();
     });
 
     alertSpy.mockRestore();

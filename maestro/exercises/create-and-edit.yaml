@@ -1,0 +1,42 @@
+appId: com.sachitgoyal.liftai
+---
+- runFlow: ../setup/reset-sample.yaml
+- tapOn:
+    id: tab-exercises
+- tapOn:
+    id: exercise-search
+- inputText: Landmine press
+- tapOn:
+    id: create-exercise-toggle
+- assertVisible:
+    id: exercise-name-input
+    text: Landmine press
+- tapOn:
+    id: muscle-Shoulders
+- scrollUntilVisible:
+    element:
+      id: save-exercise-btn
+    direction: DOWN
+- tapOn:
+    id: save-exercise-btn
+- tapOn: Mine
+- tapOn: Edit Landmine press
+- tapOn:
+    id: edit-exercise-name
+- eraseText
+- inputText: Single arm landmine press
+- hideKeyboard
+- scrollUntilVisible:
+    element: Save
+    direction: DOWN
+- tapOn: Save
+- assertVisible: Edit Single arm landmine press
+- tapOn:
+    id: exercise-search
+- inputText: Single arm landmine
+- tapOn: View Single arm landmine press progress
+- assertVisible: No workout data yet
+- tapOn:
+    id: close-exercise-btn
+- tapOn:
+    id: tab-train

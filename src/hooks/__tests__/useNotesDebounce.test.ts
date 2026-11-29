@@ -27,7 +27,9 @@ describe('useNotesDebounce', () => {
     jest.useRealTimers();
   });
 
-  it('debounces calls and saves after 500ms', () => {
+  it('debounces calls and syncs after the local save completes', async () => {
+    let finishWrite!: () => void;
+    mockUpdateExerciseMachineNotes.mockReturnValueOnce(new Promise(resolve => { finishWrite = resolve; }));
     const { result } = renderHook(() => useNotesDebounce());
 
     act(() => {
@@ -53,6 +55,8 @@ describe('useNotesDebounce', () => {
     // Now the last value should have been saved
     expect(mockUpdateExerciseMachineNotes).toHaveBeenCalledTimes(1);
     expect(mockUpdateExerciseMachineNotes).toHaveBeenCalledWith('ex-1', 'second');
+    expect(mockFireAndForgetSync).not.toHaveBeenCalled();
+    await act(async () => { finishWrite(); await result.current.flushPendingNotes(); });
     expect(mockFireAndForgetSync).toHaveBeenCalledTimes(1);
   });
 
@@ -109,10 +113,12 @@ describe('useNotesDebounce', () => {
     });
 
     await act(async () => {
+      await expect(result.current.flushPendingNotes()).rejects.toThrow(error);
       await result.current.flushPendingNotes();
     });
 
     expect(mockCaptureException).toHaveBeenCalledWith(error);
+    expect(mockUpdateExerciseMachineNotes).toHaveBeenCalledTimes(2);
   });
 
   it('clearPendingNotes clears without saving', () => {
@@ -187,6 +193,19 @@ describe('useNotesDebounce', () => {
 
     expect(mockUpdateExerciseMachineNotes).toHaveBeenCalledTimes(1);
     expect(mockUpdateExerciseMachineNotes).toHaveBeenCalledWith('ex-2', 'notes for ex2');
+  });
+
+  it('does not replay a discarded note when its in-flight write rejects', async () => {
+    let rejectWrite!: (error: Error) => void;
+    mockUpdateExerciseMachineNotes.mockReturnValueOnce(new Promise<void>((_, reject) => { rejectWrite = reject; }));
+    const { result } = renderHook(() => useNotesDebounce());
+    result.current.debouncedSaveNotes('ex-1', 'discarded edit');
+    const failedFlush = expect(result.current.flushPendingNotes()).rejects.toThrow('write failed');
+    result.current.clearPendingNotes();
+    rejectWrite(new Error('write failed'));
+    await failedFlush;
+    await result.current.flushPendingNotes();
+    expect(mockUpdateExerciseMachineNotes).toHaveBeenCalledTimes(1);
   });
 
   it('flushes pending writes and cancels timers on unmount', () => {

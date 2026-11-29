@@ -6,6 +6,7 @@ import {
   TouchableOpacity,
   StyleSheet,
   KeyboardAvoidingView,
+  ScrollView,
   Platform,
   ActivityIndicator,
 } from 'react-native';
@@ -46,103 +47,116 @@ export default function SignupScreen({ navigation }: Props) {
     }
     setError('');
     setLoading(true);
-    const { error: authError } = await supabase.auth.signUp({ email, password });
-    setLoading(false);
-    if (authError) {
-      setError(authError.message);
-    } else {
-      setSignupSuccess(true);
+    try {
+      const { error: authError } = await supabase.auth.signUp({ email: email.trim(), password });
+      if (authError) setError(authError.message);
+      else setSignupSuccess(true);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not create your account. Try again.');
+    } finally {
+      setLoading(false);
     }
   };
 
   return (
     <SafeAreaView style={authStyles.container}>
       <KeyboardAvoidingView
-        style={authStyles.inner}
+        style={authStyles.container}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
-        {signupSuccess ? (
-          <View style={styles.successContainer} testID="signup-success">
-            <Ionicons name="checkmark-circle" size={64} color={colors.success} />
-            <Text style={styles.successTitle}>Check Your Email</Text>
-            <Text style={styles.successMessage}>
-              We sent a verification link to {email}. Please check your inbox to verify your account.
-            </Text>
-            <TouchableOpacity
-              style={styles.backToLoginButton}
-              onPress={() => navigation.navigate('Login')}
-            >
-              <Text style={authStyles.primaryButtonText}>Back to Login</Text>
-            </TouchableOpacity>
-          </View>
-        ) : (
-          <>
-            <View style={authStyles.logoContainer}>
-              <Ionicons name="barbell" size={48} color={colors.primary} />
-            </View>
-
-            <Text style={authStyles.title}>Create Account</Text>
-
-            {error ? <Text style={authStyles.errorText}>{error}</Text> : null}
-
-            <TextInput
-              style={authStyles.input}
-              placeholder="Email"
-              placeholderTextColor={colors.textMuted}
-              value={email}
-              onChangeText={setEmail}
-              autoCapitalize="none"
-              keyboardType="email-address"
-              editable={!loading}
-              testID="signup-email"
-            />
-
-            <TextInput
-              style={authStyles.input}
-              placeholder="Password"
-              placeholderTextColor={colors.textMuted}
-              value={password}
-              onChangeText={setPassword}
-              secureTextEntry
-              editable={!loading}
-              testID="signup-password"
-            />
-
-            <TextInput
-              style={authStyles.input}
-              placeholder="Confirm Password"
-              placeholderTextColor={colors.textMuted}
-              value={confirmPassword}
-              onChangeText={setConfirmPassword}
-              secureTextEntry
-              editable={!loading}
-              testID="signup-confirm"
-            />
-
-            <TouchableOpacity
-              style={[authStyles.primaryButton, loading && authStyles.disabledButton]}
-              onPress={handleSignup}
-              disabled={loading}
-              testID="signup-btn"
-            >
-              {loading ? (
-                <ActivityIndicator color={colors.white} />
-              ) : (
-                <Text style={authStyles.primaryButtonText}>Create Account</Text>
-              )}
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={authStyles.switchLink}
-              onPress={() => navigation.navigate('Login')}
-              disabled={loading}
-            >
-              <Text style={authStyles.switchText}>
-                Already have an account? <Text style={authStyles.switchTextBold}>Log In</Text>
+        <ScrollView contentContainerStyle={authStyles.inner} keyboardShouldPersistTaps="handled">
+          {signupSuccess ? (
+            <View style={styles.successContainer} testID="signup-success">
+              <Ionicons name="checkmark-circle" size={64} color={colors.success} />
+              <Text style={styles.successTitle}>Check Your Email</Text>
+              <Text style={styles.successMessage}>
+                We sent a verification link to {email}. Please check your inbox to verify your account.
               </Text>
-            </TouchableOpacity>
-          </>
-        )}
+              <TouchableOpacity
+                style={styles.backToLoginButton}
+                testID="back-to-login"
+                onPress={() => navigation.navigate('Login')}
+              >
+                <Text style={authStyles.primaryButtonText}>Back to Login</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <>
+              <Text style={authStyles.wordmark}>lift.ai</Text>
+
+              <Text style={authStyles.title}>Create account</Text>
+
+              {error ? <Text style={authStyles.errorText}>{error}</Text> : null}
+
+              <Text style={authStyles.label}>Email</Text>
+              <TextInput
+                style={authStyles.input}
+                accessibilityLabel="Email"
+                textContentType="emailAddress"
+                placeholder="you@example.com"
+                placeholderTextColor={colors.textMuted}
+                value={email}
+                onChangeText={setEmail}
+                autoCapitalize="none"
+                keyboardType="email-address"
+                editable={!loading}
+                testID="signup-email"
+              />
+
+              <Text style={authStyles.label}>Password</Text>
+              <TextInput
+                style={authStyles.input}
+                accessibilityLabel="Password"
+                textContentType="newPassword"
+                placeholder="Password"
+                placeholderTextColor={colors.textMuted}
+                value={password}
+                onChangeText={setPassword}
+                secureTextEntry
+                editable={!loading}
+                testID="signup-password"
+              />
+
+              <Text style={authStyles.label}>Confirm password</Text>
+              <TextInput
+                style={authStyles.input}
+                accessibilityLabel="Confirm Password"
+                textContentType="newPassword"
+                placeholder="Confirm Password"
+                placeholderTextColor={colors.textMuted}
+                value={confirmPassword}
+                onChangeText={setConfirmPassword}
+                secureTextEntry
+                editable={!loading}
+                testID="signup-confirm"
+              />
+
+              <TouchableOpacity
+                style={[authStyles.primaryButton, loading && authStyles.disabledButton]}
+                onPress={handleSignup}
+                disabled={loading}
+                testID="signup-btn"
+              >
+                {loading ? (
+                  <ActivityIndicator color={colors.background} />
+                ) : (
+                  <Text style={authStyles.primaryButtonText}>Create account</Text>
+                )}
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={authStyles.switchLink}
+                testID="back-to-login"
+                onPress={() => navigation.navigate('Login')}
+                disabled={loading}
+              >
+                <Text style={authStyles.switchText}>
+                  Already have an account? <Text style={authStyles.switchTextBold}>Log In</Text>
+                </Text>
+              </TouchableOpacity>
+            </>
+          )}
+        </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );

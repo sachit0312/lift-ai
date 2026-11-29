@@ -49,7 +49,9 @@ function mockQueryBuilder(resolvedData: any = [], resolvedError: any = null) {
   builder.in = jest.fn().mockReturnValue(builder);
   builder.not = jest.fn().mockReturnValue(builder);
   builder.order = jest.fn().mockReturnValue(builder);
-  builder.limit = jest.fn().mockResolvedValue({ data: resolvedData, error: resolvedError });
+  builder.limit = jest.fn().mockResolvedValue({
+    data: resolvedData, error: resolvedError, count: Array.isArray(resolvedData) ? resolvedData.length : null,
+  });
   // pullWorkoutHistory pages with .range(from, to) instead of a flat .limit()
   builder.range = jest.fn().mockResolvedValue({ data: resolvedData, error: resolvedError });
   builder.upsert = jest.fn().mockResolvedValue({ error: null });

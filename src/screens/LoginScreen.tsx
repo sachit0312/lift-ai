@@ -6,6 +6,7 @@ import {
   TouchableOpacity,
   StyleSheet,
   KeyboardAvoidingView,
+  ScrollView,
   Platform,
   ActivityIndicator,
 } from 'react-native';
@@ -16,6 +17,7 @@ import * as WebBrowser from 'expo-web-browser';
 import { makeRedirectUri } from 'expo-auth-session';
 import { supabase } from '../services/supabase';
 import { colors, spacing, fontSize, fontWeight, borderRadius, layout, authStyles } from '../theme';
+import { SampleProfileButton } from '../components/SampleProfileButton';
 import type { AuthStackParamList } from '../navigation/RootNavigator';
 import { EMAIL_REGEX } from '../constants/validation';
 
@@ -94,10 +96,13 @@ export default function LoginScreen({ navigation }: Props) {
     }
     setError('');
     setLoading(true);
-    const { error: authError } = await supabase.auth.signInWithPassword({ email, password });
-    setLoading(false);
-    if (authError) {
-      setError(authError.message);
+    try {
+      const { error: authError } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+      if (authError) setError(authError.message);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not sign in. Try again.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -129,17 +134,14 @@ export default function LoginScreen({ navigation }: Props) {
       if (data?.url) {
         if (__DEV__) console.log('[OAuth] Opening browser with URL');
         const result = await WebBrowser.openAuthSessionAsync(data.url, redirectTo);
-        if (__DEV__) console.log('[OAuth] Browser result:', result);
+        if (__DEV__) console.log('[OAuth] Browser result:', result.type);
 
         if (result.type === 'success') {
-          if (__DEV__) console.log('[OAuth] Success! URL:', result.url);
           const tokens = extractOAuthTokens(result.url);
           if (__DEV__) console.log('[OAuth] Setting session');
-          await supabase.auth.setSession(tokens);
-        } else if (result.type === 'cancel') {
-          if (__DEV__) console.log('[OAuth] User cancelled');
-          throw new Error('Sign in cancelled');
-        } else {
+          const { error: sessionError } = await supabase.auth.setSession(tokens);
+          if (sessionError) throw sessionError;
+        } else if (result.type !== 'cancel' && result.type !== 'dismiss') {
           if (__DEV__) console.log('[OAuth] Unexpected result type:', result.type);
           throw new Error('Unexpected OAuth result');
         }
@@ -156,89 +158,97 @@ export default function LoginScreen({ navigation }: Props) {
   return (
     <SafeAreaView style={authStyles.container}>
       <KeyboardAvoidingView
-        style={authStyles.inner}
+        style={authStyles.container}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
-        <View style={authStyles.logoContainer}>
-          <Ionicons name="barbell" size={48} color={colors.primary} />
-        </View>
+        <ScrollView contentContainerStyle={authStyles.inner} keyboardShouldPersistTaps="handled">
+          <Text style={authStyles.wordmark}>lift.ai</Text>
 
-        <Text style={authStyles.title}>Welcome Back</Text>
+          <Text style={authStyles.title}>Sign in</Text>
 
-        {error ? <Text style={authStyles.errorText}>{error}</Text> : null}
-        {resetSent ? (
-          <Text style={styles.resetSentText}>Password reset email sent. Check your inbox.</Text>
-        ) : null}
+          {error ? <Text style={authStyles.errorText}>{error}</Text> : null}
+          {resetSent ? (
+            <Text style={styles.resetSentText}>Password reset email sent. Check your inbox.</Text>
+          ) : null}
 
-        <TextInput
-          style={authStyles.input}
-          placeholder="Email"
-          placeholderTextColor={colors.textMuted}
-          value={email}
-          onChangeText={setEmail}
-          autoCapitalize="none"
-          keyboardType="email-address"
-          editable={!isLoading}
-          testID="login-email"
-        />
+          <Text style={authStyles.label}>Email</Text>
+          <TextInput
+            style={authStyles.input}
+            accessibilityLabel="Email"
+            textContentType="emailAddress"
+            placeholder="you@example.com"
+            placeholderTextColor={colors.textMuted}
+            value={email}
+            onChangeText={setEmail}
+            autoCapitalize="none"
+            keyboardType="email-address"
+            editable={!isLoading}
+            testID="login-email"
+          />
 
-        <TextInput
-          style={authStyles.input}
-          placeholder="Password"
-          placeholderTextColor={colors.textMuted}
-          value={password}
-          onChangeText={setPassword}
-          secureTextEntry
-          editable={!isLoading}
-          testID="login-password"
-        />
+          <Text style={authStyles.label}>Password</Text>
+          <TextInput
+            style={authStyles.input}
+            accessibilityLabel="Password"
+            textContentType="password"
+            placeholder="Password"
+            placeholderTextColor={colors.textMuted}
+            value={password}
+            onChangeText={setPassword}
+            secureTextEntry
+            editable={!isLoading}
+            testID="login-password"
+          />
 
-        <TouchableOpacity
-          style={styles.forgotPasswordLink}
-          onPress={handleForgotPassword}
-          disabled={isLoading}
-          testID="forgot-password-btn"
-        >
-          <Text style={styles.forgotPasswordText}>Forgot Password?</Text>
-        </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.forgotPasswordLink}
+            onPress={handleForgotPassword}
+            disabled={isLoading}
+            testID="forgot-password-btn"
+          >
+            <Text style={styles.forgotPasswordText}>Forgot password?</Text>
+          </TouchableOpacity>
 
-        <TouchableOpacity
-          style={[authStyles.primaryButton, isLoading && authStyles.disabledButton]}
-          onPress={handleEmailLogin}
-          disabled={isLoading}
-          testID="login-btn"
-        >
-          {loading ? (
-            <ActivityIndicator color={colors.white} />
-          ) : (
-            <Text style={authStyles.primaryButtonText}>Log In</Text>
-          )}
-        </TouchableOpacity>
+          <TouchableOpacity
+            style={[authStyles.primaryButton, isLoading && authStyles.disabledButton]}
+            onPress={handleEmailLogin}
+            disabled={isLoading}
+            testID="login-btn"
+          >
+            {loading ? (
+              <ActivityIndicator color={colors.background} />
+            ) : (
+              <Text style={authStyles.primaryButtonText}>Sign in</Text>
+            )}
+          </TouchableOpacity>
 
-        <TouchableOpacity
-          style={[styles.googleButton, isLoading && authStyles.disabledButton]}
-          onPress={handleGoogleLogin}
-          disabled={isLoading}
-        >
-          {googleLoading ? (
-            <ActivityIndicator color={colors.background} />
-          ) : (
-            <View style={styles.googleButtonContent}>
-              <Ionicons name="logo-google" size={20} color={colors.background} />
-              <Text style={styles.googleButtonText}>Sign in with Google</Text>
-            </View>
-          )}
-        </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.googleButton, isLoading && authStyles.disabledButton]}
+            onPress={handleGoogleLogin}
+            disabled={isLoading}
+          >
+            {googleLoading ? (
+              <ActivityIndicator color={colors.background} />
+            ) : (
+              <View style={styles.googleButtonContent}>
+                <Ionicons name="logo-google" size={20} color={colors.background} />
+                <Text style={styles.googleButtonText}>Sign in with Google</Text>
+              </View>
+            )}
+          </TouchableOpacity>
 
-        <TouchableOpacity
-          style={authStyles.switchLink}
-          onPress={() => navigation.navigate('Signup')}
-          disabled={isLoading}
-        >
-          <Text style={authStyles.switchText}>
-            Don't have an account? <Text style={authStyles.switchTextBold}>Sign Up</Text>
-          </Text>
-        </TouchableOpacity>
+          <TouchableOpacity
+            style={authStyles.switchLink}
+            testID="open-signup"
+            onPress={() => navigation.navigate('Signup')}
+            disabled={isLoading}
+          >
+            <Text style={authStyles.switchText}>
+              Don't have an account? <Text style={authStyles.switchTextBold}>Sign Up</Text>
+            </Text>
+          </TouchableOpacity>
+          <SampleProfileButton />
+        </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );

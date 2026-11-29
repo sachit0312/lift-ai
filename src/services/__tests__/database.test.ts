@@ -370,11 +370,10 @@ describe('stampExerciseOrder', () => {
     ]);
 
     expect(__mockDb.withTransactionAsync).toHaveBeenCalled();
-    // Batched to a single CASE WHEN UPDATE rather than N separate statements.
     expect(__mockDb.runAsync).toHaveBeenCalledTimes(1);
     const call = __mockDb.runAsync.mock.calls[0];
-    expect(call[0]).toMatch(/UPDATE workout_sets SET exercise_order = CASE id/i);
-    expect(call.slice(1)).toEqual(['set-1', 1, 'set-2', 2, 'set-1', 'set-2', 'w1']);
+    expect(call[0]).toMatch(/UPDATE workout_sets SET exercise_order = positions.position/i);
+    expect(call.slice(1)).toEqual(['set-1', 1, 'set-2', 2, 'w1', 'w1']);
   });
 });
 
@@ -415,6 +414,9 @@ describe('applyWorkoutChangesToTemplate', () => {
     ]);
 
     await applyWorkoutChangesToTemplate(plan);
+    expect(__mockDb.runAsync).toHaveBeenCalledWith(
+      expect.stringContaining('INSERT INTO template_order_changes'), 't1', expect.any(String),
+    );
 
     // Filter for sort_order UPDATE calls — now a single batched CASE WHEN
     const sortCalls = __mockDb.runAsync.mock.calls.filter(

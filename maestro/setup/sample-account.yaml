@@ -1,0 +1,31 @@
+appId: com.sachitgoyal.liftai
+---
+- runFlow: reset-sample.yaml
+- tapOn:
+    id: open-account
+- assertVisible: Sample profile
+- tapOn:
+    id: sample-profile-btn
+- extendedWaitUntil:
+    visible:
+      id: login-email
+    timeout: 20000
+- tapOn:
+    id: login-btn
+- assertVisible: Please enter email and password.
+- tapOn:
+    id: forgot-password-btn
+- assertVisible: Please enter your email address first.
+- tapOn:
+    id: open-signup
+- tapOn:
+    id: signup-btn
+- assertVisible: Please fill in all fields.
+- tapOn:
+    id: back-to-login
+- tapOn:
+    id: sample-profile-btn
+- extendedWaitUntil:
+    visible:
+      id: start-upcoming-workout
+    timeout: 20000

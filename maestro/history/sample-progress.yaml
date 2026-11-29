@@ -1,0 +1,63 @@
+appId: com.sachitgoyal.liftai
+---
+- runFlow: ../setup/reset-sample.yaml
+- tapOn:
+    id: tab-progress
+- tapOn:
+    id: progress-lifts-tab
+- tapOn:
+    id: change-progress-exercise
+- tapOn:
+    id: progress-lift-search
+- inputText: Bench Press
+- tapOn: View Bench Press progress
+- assertVisible:
+    id: exercise-chart-group
+- tapOn:
+    id: metric-volume
+- assertVisible: Session volume
+- tapOn:
+    id: metric-primary
+- takeScreenshot: progress-bench
+- tapOn:
+    id: metric-volume
+- scrollUntilVisible:
+    element:
+      id: toggle-older-performances
+    direction: DOWN
+- tapOn:
+    id: toggle-older-performances
+- scrollUntilVisible:
+    element:
+      id: session-row-3
+    direction: DOWN
+- scrollUntilVisible:
+    element:
+      id: change-progress-exercise
+    direction: UP
+- tapOn:
+    id: change-progress-exercise
+- tapOn:
+    id: progress-lift-search
+- inputText: Pull-up
+- tapOn: View Pull-up progress
+- assertVisible: Best reps
+- assertNotVisible:
+    text: Estimated 1RM
+- tapOn:
+    id: change-progress-exercise
+- tapOn:
+    id: progress-lift-search
+- inputText: Overhead Press
+- tapOn: View Overhead Press progress
+- assertVisible: No estimated 1RM sessions in the last 30 days
+- assertNotVisible:
+    id: exercise-chart-group
+- assertVisible:
+    id: session-row-0
+- tapOn:
+    id: progress-journal-tab
+- assertVisible:
+    text: Upper body.*
+- tapOn:
+    id: tab-train

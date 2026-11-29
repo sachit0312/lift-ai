@@ -1,44 +1,49 @@
 appId: com.sachitgoyal.liftai
 ---
-# Machine notes: add exercise, toggle notes, type, verify persistence
-
-- runFlow: ../workout/start-empty.yaml
-
-# Search and select Bench Press
+# Machine settings stay attached to the exercise, even when the session is discarded.
+- runFlow: start-empty.yaml
 - tapOn:
-    id: "exercise-search"
-- inputText: "Bench"
-- hideKeyboard
+    id: exercise-search
+- inputText: Bench
 - tapOn:
-    id: "exercise-item-Bench-Press"
-
-# Wait for exercise block to appear
-- waitForAnimationToEnd
-
-# Tap Machine button to show notes field
-- tapOn:
-    text: "Machine"
-
-# Verify notes field appears
+    id: exercise-item-Bench-Press
+- extendedWaitUntil:
+    visible:
+      id: weight-0-0
+    timeout: 10000
+- scrollUntilVisible:
+    element:
+      text: Show settings for Bench Press
+    direction: DOWN
+    centerElement: true
+- tapOn: Show settings for Bench Press
 - assertVisible:
-    id: "machine-notes-0"
-
-# Type machine notes
+    id: machine-notes-0
 - tapOn:
-    id: "machine-notes-0"
-- inputText: "Seat position 3"
+    id: machine-notes-0
+- inputText: Seat position 3
 - hideKeyboard
-
-# Tap Hide Settings to collapse
-- tapOn:
-    text: "Hide Settings"
-
-# Verify notes field is hidden
+- tapOn: Hide settings for Bench Press
 - assertNotVisible:
-    id: "machine-notes-0"
-
-# Tap Machine again to verify persistence
-- tapOn:
-    text: "Machine"
+    id: machine-notes-0
+- tapOn: Show settings for Bench Press
 - assertVisible:
-    id: "machine-notes-0"
+    id: machine-notes-0
+- runFlow: ../setup/discard-active.yaml
+- tapOn:
+    id: tab-exercises
+- tapOn:
+    id: exercise-search
+- inputText: Bench
+- tapOn: Bench Press,.*
+- scrollUntilVisible:
+    element:
+      id: machine-notes-input
+    direction: DOWN
+- assertVisible:
+    id: machine-notes-input
+    text: Seat position 3
+- tapOn:
+    id: close-exercise-btn
+- tapOn:
+    id: tab-train

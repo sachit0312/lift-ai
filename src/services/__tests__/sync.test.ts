@@ -7,6 +7,7 @@ const { __mockDb } = require('expo-sqlite') as { __mockDb: {
 }};
 
 import * as Sentry from '@sentry/react-native';
+import { DatabaseSync } from 'node:sqlite';
 
 // ─── Mock supabase ───
 
@@ -30,7 +31,8 @@ jest.mock('../database', () => ({
 import {
   syncToSupabase,
   deleteTemplateFromSupabase,
-  deleteTemplateExerciseFromSupabase,
+  pushTemplateOrderToSupabase,
+  syncTemplateExerciseChanges,
   pullUpcomingWorkout,
   pullUpcomingWorkoutStrict,
   pullExercisesAndTemplates,
@@ -69,11 +71,15 @@ function mockQueryBuilder(resolvedData: any = [], resolvedError: any = null) {
   const builder: any = {};
   builder.select = jest.fn().mockReturnValue(builder);
   builder.delete = jest.fn().mockReturnValue(builder);
+  builder.update = jest.fn().mockReturnValue(builder);
   builder.eq = jest.fn().mockReturnValue(builder);
   builder.not = jest.fn().mockReturnValue(builder);
   builder.in = jest.fn().mockReturnValue(builder);
+  builder.gt = jest.fn().mockReturnValue(builder);
   builder.order = jest.fn().mockReturnValue(builder);
-  builder.limit = jest.fn().mockResolvedValue({ data: resolvedData, error: resolvedError });
+  builder.limit = jest.fn().mockResolvedValue({
+    data: resolvedData, error: resolvedError, count: Array.isArray(resolvedData) ? resolvedData.length : null,
+  });
   // pullWorkoutHistory pages with .range(from, to) instead of a flat .limit()
   builder.range = jest.fn().mockResolvedValue({ data: resolvedData, error: resolvedError });
   builder.upsert = jest.fn().mockResolvedValue({ error: null });
@@ -109,6 +115,18 @@ function seedLocalExercises(ids: string[]) {
   __mockDb.getAllAsync.mockImplementation(async (sql: string) =>
     typeof sql === 'string' && sql.includes('FROM exercises') ? ids.map(id => ({ id })) : [],
   );
+}
+
+function realNoteDatabase() {
+  const real = new DatabaseSync(':memory:');
+  real.exec(`
+    CREATE TABLE user_exercise_notes (
+      user_id TEXT NOT NULL, exercise_id TEXT NOT NULL, form_notes TEXT, machine_notes TEXT,
+      form_notes_revision TEXT, machine_notes_revision TEXT, needs_sync_seed INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY (user_id, exercise_id)
+    )
+  `);
+  return real;
 }
 
 describe('strict auth pull variants', () => {
@@ -234,28 +252,37 @@ describe('syncToSupabase', () => {
     );
   });
 
-  it('syncs template_exercises without user_id', async () => {
+  it.each([
+    ['rev-1', [{ id: 'te-1' }]],
+    ['legacy-membership', []],
+  ] as const)('seeds or inserts membership without overwriting remote defaults for revision %s', async (revision, inserted) => {
     setSessionAuthenticated();
 
-    const mockTemplateExercises = [
-      { id: 'te-1', template_id: 'tpl-1', exercise_id: 'ex-1', sort_order: 0, default_sets: 3, warmup_sets: 0, rest_seconds: 120 },
-    ];
+    const payload = { id: 'te-1', template_id: 'tpl-1', exercise_id: 'ex-1', sort_order: 4, default_sets: 3, warmup_sets: 0, rest_seconds: 120 };
+    const change = { id: 'te-1', template_id: 'tpl-1', action: 'add', revision };
 
     __mockDb.getAllAsync.mockResolvedValueOnce([]); // exercises
     __mockDb.getAllAsync.mockResolvedValueOnce([]); // user_exercise_notes
     __mockDb.getAllAsync.mockResolvedValueOnce([]); // templates
-    __mockDb.getAllAsync.mockResolvedValueOnce(mockTemplateExercises);
+    __mockDb.getAllAsync.mockResolvedValueOnce([change]);
+    __mockDb.getFirstAsync.mockResolvedValueOnce({ ...payload, template_name: 'Pull Day', exercise_user_id: null });
     __mockDb.getAllAsync.mockResolvedValueOnce([]); // workouts
     __mockDb.getAllAsync.mockResolvedValueOnce([]); // workout_sets
 
-    const teBuilder = mockQueryBuilder();
+    const teBuilder = mockQueryBuilder([...inserted]);
+    teBuilder.upsert.mockReturnValue(teBuilder);
     mockFromHandlers['template_exercises'] = teBuilder;
 
     await syncToSupabase();
 
     expect(teBuilder.upsert).toHaveBeenCalledWith(
-      mockTemplateExercises,
-      { onConflict: 'id' },
+      payload,
+      { onConflict: 'id', ignoreDuplicates: true },
+    );
+    expect(teBuilder.update).not.toHaveBeenCalled();
+    expect(__mockDb.runAsync).toHaveBeenCalledWith(
+      'DELETE FROM template_exercise_changes WHERE id = ? AND revision = ?',
+      'te-1', revision,
     );
   });
 
@@ -462,11 +489,12 @@ describe('syncToSupabase', () => {
     __mockDb.getAllAsync.mockResolvedValueOnce([]); // user_exercise_notes
     __mockDb.getAllAsync.mockResolvedValueOnce([]); // templates
     __mockDb.getAllAsync.mockResolvedValueOnce([
-      { id: 'te-1', template_id: 'tpl-1', exercise_id: 'ex-1', sort_order: 0, default_sets: 3 },
+      { id: 'te-1', template_id: 'tpl-1', action: 'add', revision: 'rev-1' },
     ]);
+    __mockDb.getFirstAsync.mockResolvedValueOnce({ id: 'te-1', template_id: 'tpl-1', exercise_id: 'ex-1', sort_order: 0, default_sets: 3 });
 
-    const teBuilder = mockQueryBuilder();
-    teBuilder.upsert.mockResolvedValue({ error: supabaseError });
+    const teBuilder = mockQueryBuilder(null, supabaseError);
+    teBuilder.upsert.mockReturnValue(teBuilder);
     mockFromHandlers['template_exercises'] = teBuilder;
 
     await syncToSupabase();
@@ -560,7 +588,7 @@ describe('syncToSupabase', () => {
     ]);
     __mockDb.getAllAsync.mockResolvedValueOnce([]); // user_exercise_notes
     __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'tpl-1', name: 'Push Day' }]);
-    __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'te-1', template_id: 'tpl-1', exercise_id: 'ex-1', sort_order: 0, default_sets: 3 }]);
+    __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'te-1', template_id: 'tpl-1', action: 'remove', revision: 'rev-1' }]);
     __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'w-1', template_id: 'tpl-1', started_at: '2026-01-01T10:00:00Z', finished_at: '2026-01-01T11:00:00Z', coach_notes: null, exercise_coach_notes: null, session_notes: null }]);
     __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'ws-1', workout_id: 'w-1', exercise_id: 'ex-1', set_number: 1, reps: 10, weight: 135, tag: 'working', is_completed: 1 }]);
 
@@ -580,7 +608,7 @@ describe('syncToSupabase', () => {
 
     expect(exerciseBuilder.upsert).toHaveBeenCalledTimes(1);
     expect(templateBuilder.upsert).toHaveBeenCalledTimes(1);
-    expect(teBuilder.upsert).toHaveBeenCalledTimes(1);
+    expect(teBuilder.delete).toHaveBeenCalledTimes(1);
     expect(workoutBuilder.upsert).toHaveBeenCalledTimes(1);
     expect(setsBuilder.upsert).toHaveBeenCalledTimes(1);
   });
@@ -642,20 +670,68 @@ describe('syncToSupabase', () => {
       { id: 'ex-1', name: 'Bench', type: 'weighted', muscle_groups: '[]', training_goal: 'hypertrophy', description: '' },
     ]);
     __mockDb.getAllAsync.mockResolvedValueOnce([
-      { exercise_id: 'ex-1', notes: null, form_notes: 'keep back straight', machine_notes: null },
+      { exercise_id: 'ex-1', form_notes: 'keep back straight', machine_notes: null, needs_sync_seed: 1 },
     ]); // user_exercise_notes
     __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'tpl-1', name: 'Push' }]);
-    __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'te-1', template_id: 'tpl-1', exercise_id: 'ex-1', sort_order: 0, default_sets: 3 }]);
+    __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'te-1', template_id: 'tpl-1', action: 'remove', revision: 'rev-1' }]);
     __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'w-1', template_id: 'tpl-1', started_at: '2026-01-01T10:00:00Z', finished_at: '2026-01-01T11:00:00Z', coach_notes: null, exercise_coach_notes: null, session_notes: null }]);
     __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'ws-1', workout_id: 'w-1', exercise_id: 'ex-1', set_number: 1, reps: 10, weight: 135, tag: 'working', is_completed: 1 }]);
 
     const notesBuilder = mockQueryBuilder();
+    notesBuilder.upsert.mockReturnValue({ abortSignal: async () => ({ error: null }) });
     mockFromHandlers['user_exercise_notes'] = notesBuilder;
 
     await syncToSupabase();
 
     const fromCalls = mockFrom.mock.calls.map((c: any[]) => c[0]);
     expect(fromCalls).toEqual(['exercises', 'user_exercise_notes', 'templates', 'template_exercises', 'workouts', 'workout_sets']);
+    expect(notesBuilder.upsert).toHaveBeenCalledWith(
+      [{ user_id: EXPECTED_USER_ID, exercise_id: 'ex-1', form_notes: 'keep back straight', machine_notes: null }],
+      { onConflict: 'user_id,exercise_id', ignoreDuplicates: true },
+    );
+  });
+
+  it('pushes a machine note clear without sending the cached form note or acknowledging a newer edit', async () => {
+    setSessionAuthenticated();
+    __mockDb.getAllAsync.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      { exercise_id: 'ex-1', form_notes: 'stale cue', machine_notes: null, machine_notes_revision: 'sent-rev', needs_sync_seed: 0 },
+    ]);
+    const notesBuilder = mockQueryBuilder();
+    notesBuilder.upsert.mockReturnValue({ abortSignal: async () => ({ error: null }) });
+    mockFromHandlers.user_exercise_notes = notesBuilder;
+
+    await syncToSupabase();
+
+    expect(notesBuilder.upsert).toHaveBeenCalledTimes(1);
+    expect(notesBuilder.upsert).toHaveBeenCalledWith(
+      [{ user_id: EXPECTED_USER_ID, exercise_id: 'ex-1', machine_notes: null }],
+      { onConflict: 'user_id,exercise_id', ignoreDuplicates: false },
+    );
+    const ack = __mockDb.runAsync.mock.calls.find(([sql]) => sql.includes('SET machine_notes_revision = NULL'));
+    expect(ack).toBeDefined();
+    const real = realNoteDatabase();
+    try {
+      real.prepare('INSERT INTO user_exercise_notes VALUES (?, ?, ?, ?, NULL, ?, 0)')
+        .run(EXPECTED_USER_ID, 'ex-1', 'coach updated', 'new pin', 'later-rev');
+      real.prepare(ack![0]).run(...ack!.slice(1));
+      const readRevision = real.prepare('SELECT machine_notes_revision AS revision FROM user_exercise_notes');
+      expect(readRevision.get()).toEqual({ revision: 'later-rev' });
+      real.prepare('UPDATE user_exercise_notes SET machine_notes_revision = ?').run('sent-rev');
+      real.prepare(ack![0]).run(...ack!.slice(1));
+      expect(readRevision.get()).toEqual({ revision: null });
+    } finally {
+      real.close();
+    }
+  });
+
+  it('can sync again after an attempt during account reconciliation', async () => {
+    setCurrentUserId('reconciling');
+    await syncToSupabase();
+    expect(mockGetSession).not.toHaveBeenCalled();
+    setSessionAuthenticated();
+    markSyncReadyForUser('reconciling');
+    await syncToSupabase();
+    expect(mockGetSession).toHaveBeenCalled();
   });
 
   it('drains a request made after an exercise snapshot so the later local value reaches Supabase', async () => {
@@ -896,20 +972,23 @@ describe('syncToSupabase', () => {
 });
 
 // ============================================================
-// deleteTemplateFromSupabase
+// Pending whole-template deletions
 // ============================================================
 
-describe('deleteTemplateFromSupabase', () => {
+describe('pending whole-template deletions', () => {
+  const deletedTemplate = { id: 'tpl-42', template_id: 'tpl-42', action: 'delete-template', revision: null };
+
   it('skips when no session (user not authenticated)', async () => {
     setSessionNull();
 
-    await deleteTemplateFromSupabase('tpl-1');
+    await deleteTemplateFromSupabase('tpl-42');
 
     expect(mockFrom).not.toHaveBeenCalled();
   });
 
   it('calls delete with correct template id and user_id', async () => {
     setSessionAuthenticated();
+    __mockDb.getAllAsync.mockResolvedValueOnce([deletedTemplate]);
 
     const templateBuilder = mockQueryBuilder();
     mockFromHandlers['templates'] = templateBuilder;
@@ -920,77 +999,225 @@ describe('deleteTemplateFromSupabase', () => {
     expect(templateBuilder.delete).toHaveBeenCalled();
     expect(templateBuilder.eq).toHaveBeenCalledWith('id', 'tpl-42');
     expect(templateBuilder.eq).toHaveBeenCalledWith('user_id', 'user-123');
+    expect(__mockDb.getAllAsync).toHaveBeenCalledWith(expect.stringContaining('FROM template_deletions'), 'delete-template', 'delete-template', 'tpl-42');
+    expect(__mockDb.runAsync).toHaveBeenCalledWith('DELETE FROM template_deletions WHERE id = ?', 'tpl-42');
   });
 
-  it('reports Supabase errors to Sentry without throwing', async () => {
+  it('keeps the tombstone on a failed request and retries it on the next sync', async () => {
     setSessionAuthenticated();
+    __mockDb.getAllAsync.mockResolvedValueOnce([deletedTemplate]).mockResolvedValueOnce([deletedTemplate]);
 
     const supabaseError = { message: 'RLS policy violation', code: '42501' };
     const templateBuilder = mockQueryBuilder(null, supabaseError);
     mockFromHandlers['templates'] = templateBuilder;
 
-    await deleteTemplateFromSupabase('tpl-1'); // should not throw
+    await deleteTemplateFromSupabase('tpl-42');
 
     expect(Sentry.captureException).toHaveBeenCalledWith(supabaseError);
+    expect(__mockDb.runAsync).not.toHaveBeenCalledWith('DELETE FROM template_deletions WHERE id = ?', 'tpl-42');
+
+    mockFromHandlers.templates = mockQueryBuilder();
+    await syncTemplateExerciseChanges();
+    expect(__mockDb.runAsync).toHaveBeenCalledWith('DELETE FROM template_deletions WHERE id = ?', 'tpl-42');
   });
 
-  it('catches unexpected errors (e.g. getSession throw) and reports to Sentry', async () => {
-    const thrownError = new Error('Network failure');
-    mockGetSession.mockRejectedValue(thrownError);
+  it('waits for a full template push before acknowledging a queued deletion', async () => {
+    setSessionAuthenticated();
+    __mockDb.getAllAsync
+      .mockResolvedValueOnce([]) // custom exercises
+      .mockResolvedValueOnce([]) // exercise notes
+      .mockResolvedValueOnce([{ id: 'tpl-42', name: 'Pull Day' }])
+      .mockResolvedValueOnce([deletedTemplate]); // targeted delete becomes the next queued operation
 
-    await deleteTemplateFromSupabase('tpl-1'); // should not throw
+    const templateBuilder = mockQueryBuilder();
+    mockFromHandlers.templates = templateBuilder;
+    let signalUpsert!: () => void;
+    const upsertStarted = new Promise<void>(resolve => { signalUpsert = resolve; });
+    let releaseUpsert!: () => void;
+    const upsertReleased = new Promise<void>(resolve => { releaseUpsert = resolve; });
+    templateBuilder.upsert.mockImplementationOnce(async () => {
+      signalUpsert();
+      await upsertReleased;
+      return { error: null };
+    });
 
-    expect(Sentry.captureException).toHaveBeenCalledWith(thrownError);
+    const full = syncToSupabase();
+    await upsertStarted;
+    const targeted = deleteTemplateFromSupabase('tpl-42');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(templateBuilder.delete).not.toHaveBeenCalled();
+    releaseUpsert();
+    await Promise.all([full, targeted]);
+    expect(templateBuilder.delete).toHaveBeenCalledTimes(1);
+    expect(__mockDb.runAsync).toHaveBeenCalledWith('DELETE FROM template_deletions WHERE id = ?', 'tpl-42');
   });
 });
 
 // ============================================================
-// deleteTemplateExerciseFromSupabase
+// syncTemplateExerciseChanges
 // ============================================================
 
-describe('deleteTemplateExerciseFromSupabase', () => {
+describe('syncTemplateExerciseChanges', () => {
+  const removed = { id: 'te-99', template_id: 'tpl-1', action: 'remove', revision: 'rev-1' };
+
   it('skips when no session (user not authenticated)', async () => {
     setSessionNull();
 
-    await deleteTemplateExerciseFromSupabase('te-1');
+    await syncTemplateExerciseChanges();
 
     expect(mockFrom).not.toHaveBeenCalled();
   });
 
-  it('calls delete with correct template_exercise id (no user_id filter)', async () => {
+  it('retries a pending delete by template and link ID and acknowledges it', async () => {
     setSessionAuthenticated();
+    __mockDb.getAllAsync.mockResolvedValueOnce([removed]);
 
     const teBuilder = mockQueryBuilder();
     mockFromHandlers['template_exercises'] = teBuilder;
 
-    await deleteTemplateExerciseFromSupabase('te-99');
+    await syncTemplateExerciseChanges();
 
     expect(mockFrom).toHaveBeenCalledWith('template_exercises');
     expect(teBuilder.delete).toHaveBeenCalled();
     expect(teBuilder.eq).toHaveBeenCalledWith('id', 'te-99');
-    // No user_id filter — ownership enforced via parent template RLS
-    expect(teBuilder.eq).toHaveBeenCalledTimes(1);
+    expect(teBuilder.eq).toHaveBeenCalledWith('template_id', 'tpl-1');
+    expect(__mockDb.runAsync).toHaveBeenCalledWith(
+      'DELETE FROM template_exercise_changes WHERE id = ? AND revision = ?',
+      'te-99', 'rev-1',
+    );
   });
 
   it('reports Supabase errors to Sentry without throwing', async () => {
     setSessionAuthenticated();
+    __mockDb.getAllAsync.mockResolvedValueOnce([removed]);
 
     const supabaseError = { message: 'RLS policy violation', code: '42501' };
     const teBuilder = mockQueryBuilder(null, supabaseError);
     mockFromHandlers['template_exercises'] = teBuilder;
 
-    await deleteTemplateExerciseFromSupabase('te-1'); // should not throw
+    await syncTemplateExerciseChanges();
 
     expect(Sentry.captureException).toHaveBeenCalledWith(supabaseError);
+    expect(__mockDb.runAsync).not.toHaveBeenCalledWith(
+      expect.stringContaining('DELETE FROM template_exercise_changes'),
+      'te-99', 'rev-1',
+    );
   });
 
-  it('catches unexpected errors (e.g. getSession throw) and reports to Sentry', async () => {
-    const thrownError = new Error('Network failure');
-    mockGetSession.mockRejectedValue(thrownError);
+  it('updates only the defaults for a pending defaults edit', async () => {
+    setSessionAuthenticated();
+    __mockDb.getAllAsync.mockResolvedValueOnce([{ ...removed, action: 'defaults' }]);
+    __mockDb.getFirstAsync.mockResolvedValueOnce({
+      id: removed.id, template_id: removed.template_id, exercise_id: 'ex-1',
+      default_sets: 4, warmup_sets: 2, rest_seconds: 150, sort_order: 10,
+    });
+    const teBuilder = mockQueryBuilder();
+    mockFromHandlers['template_exercises'] = teBuilder;
 
-    await deleteTemplateExerciseFromSupabase('te-1'); // should not throw
+    await syncTemplateExerciseChanges();
 
-    expect(Sentry.captureException).toHaveBeenCalledWith(thrownError);
+    expect(teBuilder.update).toHaveBeenCalledWith({ default_sets: 4, warmup_sets: 2, rest_seconds: 150 });
+    expect(teBuilder.upsert).not.toHaveBeenCalled();
+  });
+
+  it('waits for an in-flight template snapshot before pushing and acknowledging a deletion', async () => {
+    setSessionAuthenticated();
+    __mockDb.getAllAsync.mockResolvedValueOnce([removed]);
+    mockFromHandlers.templates = mockQueryBuilder([{ id: 'tpl-1', user_id: 'user-123', name: 'Legs' }]);
+    const teBuilder = mockQueryBuilder();
+    let signalSnapshot!: () => void;
+    const snapshotStarted = new Promise<void>(resolve => { signalSnapshot = resolve; });
+    let releaseSnapshot!: () => void;
+    const snapshotReleased = new Promise<void>(resolve => { releaseSnapshot = resolve; });
+    teBuilder.limit.mockImplementationOnce(async () => {
+      signalSnapshot();
+      await snapshotReleased;
+      return { data: [{ id: 'te-99', template_id: 'tpl-1', exercise_id: 'ex-1' }], error: null, count: 1 };
+    });
+    mockFromHandlers.template_exercises = teBuilder;
+
+    const pull = pullExercisesAndTemplatesStrict('user-123');
+    await snapshotStarted;
+    const push = syncTemplateExerciseChanges();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(teBuilder.delete).not.toHaveBeenCalled();
+
+    releaseSnapshot();
+    await Promise.all([pull, push]);
+    expect(teBuilder.delete).toHaveBeenCalledTimes(1);
+    const statements = __mockDb.runAsync.mock.calls.map(([sql]) => String(sql));
+    expect(statements.findIndex(sql => sql.includes('INSERT INTO template_exercises'))).toBeLessThan(
+      statements.findIndex(sql => sql.includes('DELETE FROM template_exercise_changes')),
+    );
+  });
+});
+
+describe('pending template reorder', () => {
+  const pendingOrder = { id: 'tpl-1', template_id: 'tpl-1', action: 'order', revision: 'order-1' };
+  const positions = [{ id: 'second', sort_order: 0 }, { id: 'first', sort_order: 1 }];
+
+  it('keeps a failed reorder pending and retries only sort order during normal sync', async () => {
+    setSessionAuthenticated();
+    __mockDb.getAllAsync.mockResolvedValueOnce([pendingOrder]).mockResolvedValueOnce(positions);
+    const offline = new Error('Offline');
+    const teBuilder = mockQueryBuilder();
+    teBuilder.update.mockReturnValueOnce(mockQueryBuilder(null, offline));
+    mockFromHandlers.template_exercises = teBuilder;
+
+    await pushTemplateOrderToSupabase('tpl-1');
+
+    expect(__mockDb.getAllAsync).toHaveBeenCalledWith(expect.stringContaining('FROM template_order_changes'), 'order', 'order', 'tpl-1');
+    expect(teBuilder.update.mock.calls).toEqual([[{ sort_order: 0 }], [{ sort_order: 1 }]]);
+    expect(Sentry.captureException).toHaveBeenCalledWith(offline);
+    expect(__mockDb.runAsync).not.toHaveBeenCalledWith(
+      'DELETE FROM template_order_changes WHERE template_id = ? AND revision = ?', 'tpl-1', 'order-1',
+    );
+
+    __mockDb.getAllAsync
+      .mockResolvedValueOnce([]) // exercises
+      .mockResolvedValueOnce([]) // notes
+      .mockResolvedValueOnce([]) // templates
+      .mockResolvedValueOnce([pendingOrder])
+      .mockResolvedValueOnce(positions);
+    teBuilder.update.mockClear();
+    await syncToSupabase();
+
+    expect(teBuilder.update.mock.calls).toEqual([[{ sort_order: 0 }], [{ sort_order: 1 }]]);
+    expect(teBuilder.eq).toHaveBeenCalledWith('template_id', 'tpl-1');
+    expect(__mockDb.runAsync).toHaveBeenCalledWith(
+      'DELETE FROM template_order_changes WHERE template_id = ? AND revision = ?', 'tpl-1', 'order-1',
+    );
+  });
+
+  it('holds the template pull until every reorder request settles after a partial failure', async () => {
+    setSessionAuthenticated();
+    __mockDb.getAllAsync.mockResolvedValueOnce([pendingOrder]).mockResolvedValueOnce(positions);
+    const teBuilder = mockQueryBuilder();
+    const blocked = mockQueryBuilder();
+    let signalRequest!: () => void;
+    const requested = new Promise<void>(resolve => { signalRequest = resolve; });
+    let releaseRequest!: () => void;
+    const released = new Promise<void>(resolve => { releaseRequest = resolve; });
+    blocked.then = async (resolve: (value: { error: null }) => void) => {
+      signalRequest();
+      await released;
+      resolve({ error: null });
+    };
+    teBuilder.update
+      .mockReturnValueOnce(mockQueryBuilder(null, new Error('One row failed')))
+      .mockReturnValueOnce(blocked);
+    mockFromHandlers.template_exercises = teBuilder;
+    const templateBuilder = mockQueryBuilder();
+    mockFromHandlers.templates = templateBuilder;
+
+    const push = pushTemplateOrderToSupabase('tpl-1');
+    await requested;
+    const pull = pullExercisesAndTemplatesStrict('user-123');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(templateBuilder.select).not.toHaveBeenCalled();
+    releaseRequest();
+    await Promise.all([push, pull]);
+    expect(templateBuilder.select).toHaveBeenCalled();
   });
 });
 
@@ -1468,7 +1695,7 @@ describe('pullExercisesAndTemplates', () => {
     expect(insertCall![5]).toBe('["Chest","Triceps"]'); // JSON.stringify
   });
 
-  it('pulls user_exercise_notes and upserts into local SQLite (last-write-wins)', async () => {
+  it('pulls new coach notes while retaining dirty local fields', async () => {
     setSessionAuthenticated();
 
     const mockExercises = [
@@ -1495,13 +1722,23 @@ describe('pullExercisesAndTemplates', () => {
       (c: any[]) => typeof c[0] === 'string' && c[0].includes('INSERT INTO user_exercise_notes'),
     );
     expect(notesInsertCall).toBeDefined();
-    // Confirm form_notes is still being upserted
-    expect(notesInsertCall![0]).toMatch(/ON CONFLICT.*form_notes=excluded\.form_notes/s);
-    // Confirm the bare `notes` column is gone (boundary class avoids matching `form_notes=excluded.form_notes` substring)
-    expect(notesInsertCall![0]).not.toMatch(/[\s,(]notes=excluded\.notes/);
     expect(notesInsertCall![2]).toBe('ex-1'); // exercise_id param
     expect(notesInsertCall![3]).toBe('keep back straight'); // form_notes
     expect(notesInsertCall![4]).toBe('Use seat 3'); // machine_notes
+    const real = realNoteDatabase();
+    try {
+      real.prepare('INSERT INTO user_exercise_notes VALUES (?, ?, ?, ?, NULL, ?, 1)')
+        .run(EXPECTED_USER_ID, 'ex-1', 'old cue', 'offline seat 7', 'pending-rev');
+      real.prepare(notesInsertCall![0]).run(...notesInsertCall!.slice(1));
+      expect(real.prepare('SELECT * FROM user_exercise_notes').get()).toMatchObject({
+        form_notes: 'keep back straight',
+        machine_notes: 'offline seat 7',
+        machine_notes_revision: 'pending-rev',
+        needs_sync_seed: 0,
+      });
+    } finally {
+      real.close();
+    }
   });
 
   it('converts muscle_groups JSONB array to JSON string', async () => {
@@ -1606,7 +1843,7 @@ describe('pullExercisesAndTemplates', () => {
 
     expect(mockFrom).toHaveBeenCalledWith('template_exercises');
     expect(teBuilder.in).toHaveBeenCalledWith('template_id', ['tpl-1']);
-    expect(teBuilder.order).toHaveBeenCalledWith('sort_order');
+    expect(teBuilder.order).toHaveBeenCalledWith('id');
 
     const teInserts = __mockDb.runAsync.mock.calls.filter(
       (c: any[]) => typeof c[0] === 'string' && c[0].includes('INSERT INTO template_exercises'),
@@ -1653,11 +1890,39 @@ describe('pullExercisesAndTemplates', () => {
     );
     expect(deleteCall).toBeDefined();
     expect(deleteCall![0]).toContain('NOT IN');
+    expect(deleteCall![0]).toContain("SELECT id FROM template_exercise_changes WHERE action = 'add'");
     expect(deleteCall![1]).toBe('tpl-1');
     expect(deleteCall![2]).toBe('te-2');
+
+    const insertCall = __mockDb.runAsync.mock.calls.find(
+      (c: any[]) => typeof c[0] === 'string' && c[0].includes('INSERT INTO template_exercises'),
+    );
+    const local = new DatabaseSync(':memory:');
+    try {
+      local.exec(`
+        CREATE TABLE templates (id TEXT PRIMARY KEY);
+        CREATE TABLE template_exercises (id TEXT PRIMARY KEY, template_id TEXT, exercise_id TEXT, sort_order INTEGER, default_sets INTEGER, warmup_sets INTEGER, rest_seconds INTEGER);
+        CREATE TABLE template_exercise_changes (id TEXT PRIMARY KEY, revision TEXT);
+        CREATE TABLE template_order_changes (template_id TEXT);
+        INSERT INTO templates VALUES ('tpl-1');
+        INSERT INTO template_exercises VALUES ('te-2','tpl-1','ex-2',5,9,2,90);
+        INSERT INTO template_exercise_changes VALUES ('te-2','legacy-membership');
+      `);
+      const pullRow = local.prepare(insertCall![0]);
+      pullRow.run(...insertCall!.slice(1));
+      expect(local.prepare('SELECT default_sets FROM template_exercises').get()?.default_sets).toBe(3);
+      local.exec("UPDATE template_exercise_changes SET revision='local-edit'; UPDATE template_exercises SET default_sets=6");
+      pullRow.run(...insertCall!.slice(1));
+      expect(local.prepare('SELECT default_sets FROM template_exercises').get()?.default_sets).toBe(6);
+    } finally {
+      local.close();
+    }
+    expect(insertCall?.slice(1, 3)).toEqual(['te-2', 'tpl-1']);
+    expect(insertCall?.[0]).toContain('AND EXISTS (SELECT 1 FROM templates WHERE id=incoming.template_id)');
+    expect(insertCall?.[0]).toContain('SELECT 1 FROM template_order_changes WHERE template_id=excluded.template_id');
   });
 
-  it('deletes all template_exercises when MCP removes all exercises from a template', async () => {
+  it('keeps only pending additions when MCP removes all exercises from a template', async () => {
     setSessionAuthenticated();
 
     const exerciseBuilder = mockQueryBuilder([], null);
@@ -1676,10 +1941,56 @@ describe('pullExercisesAndTemplates', () => {
     await pullExercisesAndTemplates();
 
     const deleteCall = __mockDb.runAsync.mock.calls.find(
-      (c: any[]) => typeof c[0] === 'string' && c[0].includes('DELETE FROM template_exercises WHERE template_id = ?') && !c[0].includes('NOT IN'),
+      (c: any[]) => typeof c[0] === 'string' && c[0].includes('DELETE FROM template_exercises WHERE template_id = ?'),
     );
     expect(deleteCall).toBeDefined();
     expect(deleteCall![1]).toBe('tpl-1');
+    expect(deleteCall!.slice(1)).toEqual(['tpl-1']);
+    expect(deleteCall![0]).toContain("SELECT id FROM template_exercise_changes WHERE action = 'add'");
+  });
+
+  it('keeps rows from later template exercise pages when pruning local rows', async () => {
+    setSessionAuthenticated();
+    mockFromHandlers.templates = mockQueryBuilder([
+      { id: 'tpl-1', user_id: EXPECTED_USER_ID, name: 'Push', created_at: 'x', updated_at: 'y' },
+    ]);
+    const first = { id: 'te-1', template_id: 'tpl-1', exercise_id: 'ex-1', sort_order: 1, default_sets: 3 };
+    const second = { id: 'te-2', template_id: 'tpl-1', exercise_id: 'ex-2', sort_order: 0, default_sets: 4 };
+    const teBuilder = mockQueryBuilder();
+    teBuilder.limit
+      .mockResolvedValueOnce({ data: [first], error: null, count: 2 })
+      .mockResolvedValueOnce({ data: [second], error: null, count: null });
+    mockFromHandlers.template_exercises = teBuilder;
+
+    await pullExercisesAndTemplatesStrict(EXPECTED_USER_ID);
+
+    expect(teBuilder.gt).toHaveBeenCalledWith('id', first.id);
+    const writes = __mockDb.runAsync.mock.calls;
+    const prune = writes.find(([sql]) => sql.includes('DELETE FROM template_exercises'));
+    expect(prune?.slice(1)).toEqual(['tpl-1', second.id, first.id]);
+    const inserts = writes.filter(([sql]) => sql.includes('INSERT INTO template_exercises'));
+    expect(inserts.map(([, id]) => id)).toEqual([second.id, first.id]);
+  });
+
+  it('leaves local template exercises alone if a later page is missing', async () => {
+    setSessionAuthenticated();
+    mockFromHandlers.templates = mockQueryBuilder([
+      { id: 'tpl-1', user_id: EXPECTED_USER_ID, name: 'Push', created_at: 'x', updated_at: 'y' },
+    ]);
+    const teBuilder = mockQueryBuilder();
+    teBuilder.limit
+      .mockResolvedValueOnce({
+        data: [{ id: 'te-1', template_id: 'tpl-1', exercise_id: 'ex-1', sort_order: 0, default_sets: 3 }],
+        error: null,
+        count: 2,
+      })
+      .mockResolvedValueOnce({ data: [], error: null, count: null });
+    mockFromHandlers.template_exercises = teBuilder;
+
+    await expect(pullExercisesAndTemplatesStrict(EXPECTED_USER_ID)).rejects.toThrow(
+      'Incomplete template_exercises pull',
+    );
+    expect(__mockDb.runAsync.mock.calls.filter(([sql]) => sql.includes('template_exercises'))).toEqual([]);
   });
 
   it('handles empty exercises and templates from Supabase', async () => {
@@ -1875,7 +2186,7 @@ describe('pullWorkoutHistory', () => {
     await pullWorkoutHistory();
 
     expect(mockFrom).toHaveBeenCalledWith('workout_sets');
-    expect(setsBuilder.select).toHaveBeenCalledWith('*');
+    expect(setsBuilder.select).toHaveBeenCalledWith('*', { count: 'exact' });
     expect(setsBuilder.in).toHaveBeenCalledWith('workout_id', ['w-1']);
 
     const setInserts = __mockDb.runAsync.mock.calls.filter(
@@ -1890,6 +2201,34 @@ describe('pullWorkoutHistory', () => {
     expect(setInserts[1][1]).toBe('ws-2');
     expect(setInserts[1][9]).toBe(0);
     expect(setInserts[1][10]).toBeNull();
+  });
+
+  it('restores every set when one workout ID chunk exceeds the API row limit', async () => {
+    setSessionAuthenticated();
+    seedLocalExercises(['ex-1']);
+    const workouts = Array.from({ length: 50 }, (_, i) => ({
+      id: `w-${i}`, user_id: EXPECTED_USER_ID, template_id: null, started_at: 'x', finished_at: 'y',
+      coach_notes: null, exercise_coach_notes: null, session_notes: null,
+    }));
+    const sets = Array.from({ length: 1050 }, (_, i) => ({
+      id: `set-${String(i).padStart(4, '0')}`, workout_id: workouts[Math.floor(i / 21)].id,
+      exercise_id: 'ex-1', set_number: (i % 21) + 1, reps: 10, weight: 135,
+      tag: 'working', rpe: null, is_completed: true, notes: null,
+    }));
+    mockFromHandlers.workouts = mockQueryBuilder(workouts);
+    const setsBuilder = mockQueryBuilder();
+    setsBuilder.limit
+      .mockResolvedValueOnce({ data: sets.slice(0, 1000), error: null, count: sets.length })
+      .mockResolvedValueOnce({ data: sets.slice(1000), error: null, count: null });
+    mockFromHandlers.workout_sets = setsBuilder;
+
+    await pullWorkoutHistoryStrict(EXPECTED_USER_ID);
+
+    expect(setsBuilder.order).toHaveBeenCalledWith('id');
+    expect(setsBuilder.gt).toHaveBeenCalledWith('id', sets[999].id);
+    expect(setsBuilder.limit).toHaveBeenCalledTimes(2);
+    const inserts = __mockDb.runAsync.mock.calls.filter(([sql]) => sql.includes('INSERT INTO workout_sets'));
+    expect(inserts.map(([, id]) => id)).toEqual(sets.map(set => set.id));
   });
 
   it('handles Supabase error on workouts query', async () => {

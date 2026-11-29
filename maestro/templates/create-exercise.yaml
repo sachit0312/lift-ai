@@ -1,44 +1,62 @@
 appId: com.sachitgoyal.liftai
 ---
-- launchApp:
-    clearState: true
-- waitForAnimationToEnd
-
-# Navigate to Templates tab
+# Create a reusable routine, then create and add a custom exercise to it.
+- runFlow: ../setup/reset-sample.yaml
+- scrollUntilVisible:
+    element:
+      id: open-routines
+    direction: DOWN
 - tapOn:
-    text: "Templates.*"
-
-# Create a new template via native iOS Alert.prompt
+    id: open-routines
+- extendedWaitUntil:
+    visible:
+      id: create-template-fab
+    timeout: 10000
 - tapOn:
-    id: "create-template-fab"
-- inputText: "Test Template"
+    id: create-template-fab
 - tapOn:
-    text: "OK"
-- waitForAnimationToEnd
-
-# Tap Add Exercise on TemplateDetailScreen
+    id: template-name-input
+- inputText: Maestro RDL Routine
 - tapOn:
-    id: "template-add-exercise-btn"
-
-# Toggle create form
+    id: template-create-btn
+- extendedWaitUntil:
+    visible:
+      id: template-add-exercise-btn
+    timeout: 10000
 - tapOn:
-    id: "create-exercise-toggle"
-
-# Input exercise name then dismiss keyboard
+    id: template-add-exercise-btn
+- assertVisible:
+    id: picker-exercise-search
 - tapOn:
-    id: "exercise-name-input"
-- inputText: "Romanian Deadlift"
-- hideKeyboard
-
-# Select muscle groups
+    id: create-exercise-toggle
 - tapOn:
-    id: "muscle-Hamstrings"
+    id: exercise-name-input
+- inputText: Romanian Deadlift
+- pressKey: Enter
+- assertVisible:
+    id: exercise-name-input
+    text: Romanian Deadlift
 - tapOn:
-    id: "muscle-Glutes"
-
-# Swipe up to reveal save button, then tap
-- swipe:
-    start: 50%, 60%
-    end: 50%, 30%
+    id: muscle-Hamstrings
 - tapOn:
-    id: "save-exercise-btn"
+    id: muscle-Glutes
+- scrollUntilVisible:
+    element:
+      id: save-exercise-btn
+    direction: DOWN
+    centerElement: true
+- tapOn:
+    id: save-exercise-btn
+- extendedWaitUntil:
+    visible: Romanian Deadlift
+    timeout: 10000
+- assertVisible:
+    id: rest-value-0
+- tapOn:
+    id: start-routine-btn
+- extendedWaitUntil:
+    visible:
+      id: finish-workout-btn
+    timeout: 10000
+- assertVisible: Collapse Romanian Deadlift
+- runFlow: ../setup/discard-active.yaml

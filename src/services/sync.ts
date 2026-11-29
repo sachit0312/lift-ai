@@ -3,7 +3,7 @@ import type { Session } from '@supabase/supabase-js';
 import { supabase } from './supabase';
 import {
   getDb,
-  clearLocalUpcomingWorkout,
+  LEGACY_TEMPLATE_REVISION,
   getCurrentUserGeneration,
   isSyncReadyForGeneration,
   runInTransaction,
@@ -89,6 +89,51 @@ async function dedupePull(key: string, run: () => Promise<void>): Promise<void> 
 /** Rows per page when pulling workout history, and a hard stop so a bad response can't spin. */
 const PULL_PAGE_SIZE = 200;
 const MAX_PULL_PAGES = 50;
+const CHILD_PULL_PAGE_SIZE = 1000;
+
+/** Chunk parent IDs for URL length, then page their children for the API row limit. */
+async function fetchChildRows<Row extends { id: string }>(
+  table: 'template_exercises' | 'workout_sets',
+  parentColumn: 'template_id' | 'workout_id',
+  parentIds: string[],
+): Promise<Row[]> {
+  const rows: Row[] = [];
+  for (let i = 0; i < parentIds.length; i += IN_CHUNK_SIZE) {
+    const chunk = parentIds.slice(i, i + IN_CHUNK_SIZE);
+    let expectedCount: number | null = null;
+    let fetchedCount = 0;
+    let afterId: string | undefined;
+
+    do {
+      let query = supabase
+        .from(table)
+        .select('*', afterId === undefined ? { count: 'exact' } : undefined)
+        .in(parentColumn, chunk)
+        .order('id');
+      if (afterId !== undefined) query = query.gt('id', afterId);
+
+      const { data, error, count } = await query.limit(CHILD_PULL_PAGE_SIZE);
+      if (error) throw error;
+
+      // An exact count also handles projects whose row limit is lower than our page size.
+      // Never treat an incomplete template response as proof that a local row was deleted.
+      expectedCount ??= count;
+      const page = data as Row[] | null;
+      const lastId = page?.[page.length - 1]?.id;
+      if (
+        expectedCount == null || !page || fetchedCount + page.length > expectedCount ||
+        (fetchedCount < expectedCount && (!lastId || (afterId !== undefined && lastId <= afterId)))
+      ) {
+        throw new Error(`Incomplete ${table} pull`);
+      }
+
+      rows.push(...page);
+      fetchedCount += page.length;
+      afterId = lastId;
+    } while (fetchedCount < expectedCount);
+  }
+  return rows;
+}
 
 /** Rows per local write transaction during a history import. Bounds how long any single
  *  transaction holds the SQLite write connection while still batching fsyncs. */
@@ -139,6 +184,85 @@ interface SyncExerciseNotesRow {
   exercise_id: string;
   form_notes: string | null;
   machine_notes: string | null;
+  form_notes_revision: string | null;
+  machine_notes_revision: string | null;
+  needs_sync_seed: number;
+}
+
+const exerciseNoteFields = ['form_notes', 'machine_notes'] as const;
+let exerciseNotePushQueue: Promise<void> = Promise.resolve();
+let exerciseNotePushEpoch = 0;
+
+function pushExerciseNotes(
+  db: Awaited<ReturnType<typeof getDb>>,
+  userId: string,
+  canContinue: () => boolean,
+  exerciseId: string | null = null,
+): Promise<void> {
+  const run = exerciseNotePushQueue.then(async () => {
+    if (!canContinue()) return;
+    const notes = await db.getAllAsync<SyncExerciseNotesRow>(
+      `SELECT exercise_id, form_notes, machine_notes, form_notes_revision, machine_notes_revision, needs_sync_seed
+       FROM user_exercise_notes WHERE user_id = ? AND (? IS NULL OR exercise_id = ?)
+         AND (form_notes_revision IS NOT NULL OR machine_notes_revision IS NOT NULL
+           OR (needs_sync_seed = 1 AND (form_notes IS NOT NULL OR machine_notes IS NOT NULL)))`,
+      userId, exerciseId, exerciseId,
+    );
+
+    // Legacy rows may initialize missing cloud rows. Only an explicit local edit can
+    // overwrite an existing field, and its payload never carries the cached sibling.
+    for (const field of ['seed', ...exerciseNoteFields] as const) {
+      const revisionColumn = field === 'seed' ? null : `${field}_revision` as const;
+      const pending = notes.filter(note => revisionColumn
+        ? note[revisionColumn] != null
+        : note.needs_sync_seed === 1 && (note.form_notes != null || note.machine_notes != null));
+      for (let i = 0; i < pending.length; i += UPSERT_CHUNK_SIZE) {
+        if (!canContinue()) return;
+        const chunk = pending.slice(i, i + UPSERT_CHUNK_SIZE);
+        const rows = chunk.map(note => ({
+          user_id: userId,
+          exercise_id: note.exercise_id,
+          ...(field === 'seed'
+            ? { form_notes: note.form_notes, machine_notes: note.machine_notes }
+            : { [field]: note[field] }),
+        }));
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15_000);
+        try {
+          const { error } = await supabase.from('user_exercise_notes').upsert(rows, {
+            onConflict: 'user_id,exercise_id',
+            ignoreDuplicates: field === 'seed',
+          }).abortSignal(controller.signal);
+          if (error) throw error;
+          if (!canContinue()) return;
+          await runInTransaction(db, async () => {
+            if (!canContinue()) return;
+            exerciseNotePushEpoch += 1;
+            for (const note of chunk) {
+              if (revisionColumn) {
+                await db.runAsync(
+                  `UPDATE user_exercise_notes SET ${revisionColumn} = NULL
+                   WHERE user_id = ? AND exercise_id = ? AND ${revisionColumn} = ?`,
+                  userId, note.exercise_id, note[revisionColumn],
+                );
+              } else {
+                await db.runAsync(
+                  'UPDATE user_exercise_notes SET needs_sync_seed = 0 WHERE user_id = ? AND exercise_id = ?',
+                  userId, note.exercise_id,
+                );
+              }
+            }
+          });
+        } catch (error) {
+          handleSyncError('push exercise notes', error);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+  });
+  exerciseNotePushQueue = run.catch(() => {});
+  return run;
 }
 
 /** Template row for sync — subset of columns selected */
@@ -157,6 +281,36 @@ interface SyncTemplateExerciseRow {
   default_sets: number;
   warmup_sets: number;
   rest_seconds: number;
+}
+
+interface PendingTemplateChange {
+  id: string;
+  template_id: string;
+  action: 'add' | 'remove' | 'defaults' | 'delete-template' | 'order';
+  revision: string | null;
+}
+
+interface TemplateOrderRow {
+  id: string;
+  sort_order: number;
+}
+
+type TemplateChangeScope = { action: 'delete-template' | 'order'; templateId: string };
+
+interface PendingTemplateExerciseRow extends SyncTemplateExerciseRow {
+  sort_order: number;
+  template_name: string;
+  exercise_user_id: string | null;
+}
+
+// A pull must not apply a snapshot taken before an acknowledged push cleared its pending row.
+// Serialize the remote operations without holding a SQLite transaction across network calls.
+let templateMembershipSync: Promise<void> = Promise.resolve();
+
+function serializeTemplateMembershipSync(run: () => Promise<void>): Promise<void> {
+  const next = templateMembershipSync.then(run);
+  templateMembershipSync = next.catch(() => {});
+  return next;
 }
 
 /** Workout row for sync — subset of columns selected */
@@ -208,7 +362,9 @@ export function syncToSupabase(): Promise<void> {
   pushRequestedGeneration = authGeneration();
   pushRequested = true;
   if (!inFlightPush) {
-    inFlightPush = drainPushes();
+    // Install the promise before the drain can clear it. A disabled generation
+    // can finish synchronously without reaching an await inside drainPushes.
+    inFlightPush = Promise.resolve().then(drainPushes);
   }
   return inFlightPush;
 }
@@ -250,26 +406,31 @@ async function pushToSupabase(expectedGeneration: number): Promise<void> {
     // (e.g., during a race with AuthContext propagation) get rewritten to the
     // real session user id so they're picked up by the push queries below.
     try {
-      // user_exercise_notes has PRIMARY KEY (user_id, exercise_id), so a 'local' row
-      // can collide with an existing real-user row on the same exercise.
-      //
-      // These are MERGED per-column, not replaced wholesale. upsertExerciseNote writes
-      // one field at a time, so a 'local' row usually carries a value in exactly one of
-      // form_notes/machine_notes and NULL in the other. Deleting the real-user row and
-      // promoting the local one in its place therefore destroyed whatever the user had
-      // in the sibling column — and pushed that null on to Supabase. COALESCE keeps the
-      // local value where it has one and falls back to the existing value otherwise.
-      //
-      // Wrapped in a transaction so the merge and the cleanup delete cannot half-apply
-      // and strand rows under 'local' or lose the real-user row entirely.
+      // Keep each revision with its value. A revision on a NULL value is an explicit
+      // clear. If both rows have pending edits, use the edit already scoped to the owner.
       await runInTransaction(db, async () => {
+        if (!canContinue()) return;
         await db.runAsync(
-          `INSERT INTO user_exercise_notes (user_id, exercise_id, form_notes, machine_notes)
-           SELECT ?, exercise_id, form_notes, machine_notes
+          `INSERT INTO user_exercise_notes (
+             user_id, exercise_id, form_notes, machine_notes, form_notes_revision, machine_notes_revision, needs_sync_seed, default_rest_seconds
+           )
+           SELECT ?, exercise_id, form_notes, machine_notes, form_notes_revision, machine_notes_revision, needs_sync_seed, default_rest_seconds
              FROM user_exercise_notes WHERE user_id = 'local'
            ON CONFLICT(user_id, exercise_id) DO UPDATE SET
-             form_notes = COALESCE(excluded.form_notes, user_exercise_notes.form_notes),
-             machine_notes = COALESCE(excluded.machine_notes, user_exercise_notes.machine_notes)`,
+             default_rest_seconds = COALESCE(user_exercise_notes.default_rest_seconds, excluded.default_rest_seconds),
+             form_notes = CASE
+               WHEN user_exercise_notes.form_notes_revision IS NOT NULL THEN user_exercise_notes.form_notes
+               WHEN excluded.form_notes_revision IS NOT NULL THEN excluded.form_notes
+               ELSE COALESCE(excluded.form_notes, user_exercise_notes.form_notes)
+             END,
+             machine_notes = CASE
+               WHEN user_exercise_notes.machine_notes_revision IS NOT NULL THEN user_exercise_notes.machine_notes
+               WHEN excluded.machine_notes_revision IS NOT NULL THEN excluded.machine_notes
+               ELSE COALESCE(excluded.machine_notes, user_exercise_notes.machine_notes)
+             END,
+             form_notes_revision = COALESCE(user_exercise_notes.form_notes_revision, excluded.form_notes_revision),
+             machine_notes_revision = COALESCE(user_exercise_notes.machine_notes_revision, excluded.machine_notes_revision),
+             needs_sync_seed = MAX(user_exercise_notes.needs_sync_seed, excluded.needs_sync_seed)`,
           session.user.id,
         );
         await db.runAsync(`DELETE FROM user_exercise_notes WHERE user_id = 'local'`);
@@ -305,41 +466,22 @@ async function pushToSupabase(expectedGeneration: number): Promise<void> {
     }
     if (!canContinue()) return;
 
-    // User exercise notes — push all (use session.user.id, not getCurrentUserId(), to avoid stale 'local' on token refresh)
-    const noteRows = await db.getAllAsync<SyncExerciseNotesRow>(
-      'SELECT exercise_id, form_notes, machine_notes FROM user_exercise_notes WHERE user_id = ?',
-      session.user.id,
-    );
-    if (!canContinue()) return;
-    if (noteRows.length > 0) {
-      const mappedNotes = noteRows.map(n => ({
-        user_id: session.user.id,
-        exercise_id: n.exercise_id,
-        form_notes: n.form_notes,
-        machine_notes: n.machine_notes,
-      }));
-      const { error: notesErr } = await supabase.from('user_exercise_notes').upsert(mappedNotes, { onConflict: 'user_id,exercise_id' });
-      if (notesErr) handleSyncError('user_exercise_notes', notesErr);
-    }
+    await pushExerciseNotes(db, session.user.id, canContinue).catch(error => handleSyncError('exercise notes', error));
     if (!canContinue()) return;
 
-    // Templates — select specific columns
-    const templates = await db.getAllAsync<SyncTemplateRow>('SELECT id, name FROM templates');
-    if (!canContinue()) return;
-    if (templates.length > 0) {
-      const mapped = templates.map((t: SyncTemplateRow) => ({ ...t, user_id: session.user.id }));
+    // A full template push must not recreate a template after a concurrent delete.
+    await serializeTemplateMembershipSync(async () => {
+      if (!canContinue()) return;
+      const templates = await db.getAllAsync<SyncTemplateRow>('SELECT id, name FROM templates');
+      if (!canContinue() || templates.length === 0) return;
+      const mapped = templates.map(t => ({ ...t, user_id: session.user.id }));
       const { error } = await supabase.from('templates').upsert(mapped, { onConflict: 'id' });
       if (error) handleSyncError('templates', error);
-    }
+    });
     if (!canContinue()) return;
 
-    // Template exercises — select specific columns (sort_order excluded — pushed only by explicit reorder ops)
-    const templateExercises = await db.getAllAsync<SyncTemplateExerciseRow>('SELECT id, template_id, exercise_id, default_sets, warmup_sets, rest_seconds FROM template_exercises');
-    if (!canContinue()) return;
-    if (templateExercises.length > 0) {
-      const { error } = await supabase.from('template_exercises').upsert(templateExercises, { onConflict: 'id' });
-      if (error) handleSyncError('template_exercises', error);
-    }
+    await pushPendingTemplateChanges(session, expectedGeneration, true)
+      .catch(error => handleSyncError('template changes', error));
     if (!canContinue()) return;
 
     // Workouts (only finished) — select specific columns
@@ -387,172 +529,195 @@ async function pushToSupabase(expectedGeneration: number): Promise<void> {
   }
 }
 
-/**
- * Push exactly the rows needed for one newly-added template exercise, in FK order.
- *
- * Callers need this durable BEFORE they navigate away, because pullTemplates deletes any local
- * template_exercise whose id is absent from Supabase — so an unpushed row is indistinguishable
- * from one MCP deleted, and the next WorkoutScreen focus silently removes it.
- *
- * Deliberately NOT syncToSupabase(): that pushes the user's entire finished-workout corpus
- * (every workout and every set, with no dirty tracking), which is seconds of upload on a slow
- * connection to persist a single row, blocking a tap the whole time.
- *
- * Returns false if the push could not be completed, so the caller can decide whether to warn.
- */
-export async function pushTemplateExercise(templateExerciseId: string): Promise<boolean> {
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return false;
+async function syncPendingTemplateChanges(scope?: TemplateChangeScope): Promise<void> {
+  const generation = authGeneration();
+  const { data: { session } } = await supabase.auth.getSession();
+  if (session) await pushPendingTemplateChanges(session, generation, false, scope);
+}
 
+/** Retry pending template changes without uploading workout history. */
+export function syncTemplateExerciseChanges(): Promise<void> {
+  return syncPendingTemplateChanges();
+}
+
+export function deleteTemplateFromSupabase(templateId: string): Promise<void> {
+  return syncPendingTemplateChanges({ action: 'delete-template', templateId })
+    .catch(error => handleSyncError('deleteTemplateFromSupabase', error));
+}
+
+function pushPendingTemplateChanges(
+  session: Session,
+  generation: number,
+  parentsPushed = false,
+  scope?: TemplateChangeScope,
+): Promise<void> {
+  return serializeTemplateMembershipSync(async () => {
+    const canContinue = () => authGeneration() === generation && isSyncReadyForGeneration(generation);
+    if (!canContinue()) return;
     const db = await getDb();
-
-    const row = await db.getFirstAsync<{
-      id: string;
-      template_id: string;
-      exercise_id: string;
-      default_sets: number;
-      warmup_sets: number;
-      rest_seconds: number;
-      sort_order: number;
-      template_name: string;
-      exercise_user_id: string | null;
-    }>(
-      `SELECT te.id, te.template_id, te.exercise_id, te.default_sets, te.warmup_sets,
-              te.rest_seconds, te.sort_order,
-              t.name AS template_name, e.user_id AS exercise_user_id
-         FROM template_exercises te
-         JOIN templates t ON te.template_id = t.id
-         JOIN exercises e ON te.exercise_id = e.id
-        WHERE te.id = ?`,
-      templateExerciseId,
-    );
-    if (!row) return false;
-
-    // 1. Custom exercise first — template_exercises.exercise_id references it. Global
-    //    exercises (user_id IS NULL) already exist remotely and are never pushed.
-    if (row.exercise_user_id !== null) {
-      const ex = await db.getFirstAsync<SyncExerciseRow>(
-        'SELECT id, user_id, name, type, muscle_groups, training_goal, description FROM exercises WHERE id = ?',
-        row.exercise_id,
+    const pending = await runInTransaction(db, async () => {
+      const changes = await db.getAllAsync<PendingTemplateChange>(
+        `SELECT id, template_id, action, revision FROM (
+           SELECT id, id AS template_id, 'delete-template' AS action, NULL AS revision FROM template_deletions
+           UNION ALL
+           SELECT id, template_id, action, revision FROM template_exercise_changes
+           UNION ALL
+           SELECT template_id, template_id, 'order', revision FROM template_order_changes
+         )
+         WHERE ? IS NULL OR (action = ? AND template_id = ?)
+         ORDER BY CASE WHEN action = 'order' THEN 1 ELSE 0 END`,
+        scope?.action ?? null, scope?.action ?? null, scope?.templateId ?? null,
       );
-      if (ex) {
-        const { error } = await supabase.from('exercises').upsert({
-          id: ex.id,
-          user_id: session.user.id,
-          name: ex.name,
-          type: ex.type,
-          muscle_groups: JSON.parse(ex.muscle_groups || '[]'),
-          training_goal: ex.training_goal,
-          description: ex.description,
-        }, { onConflict: 'id' });
-        if (error) { handleSyncError('pushTemplateExercise: exercise', error); return false; }
-      }
+      return Promise.all(changes.map(async change => {
+        if (change.action === 'order') {
+          const order = await db.getAllAsync<TemplateOrderRow>(
+            'SELECT id, sort_order FROM template_exercises WHERE template_id = ? ORDER BY sort_order, id',
+            change.template_id,
+          );
+          return { change, row: null, order };
+        }
+        if (change.action === 'remove' || change.action === 'delete-template') return { change, row: null };
+        const row = await db.getFirstAsync<PendingTemplateExerciseRow>(
+          `SELECT te.id, te.template_id, te.exercise_id, te.default_sets, te.warmup_sets,
+                  te.rest_seconds, te.sort_order,
+                  t.name AS template_name, e.user_id AS exercise_user_id
+             FROM template_exercises te
+             JOIN templates t ON te.template_id = t.id
+             JOIN exercises e ON te.exercise_id = e.id
+            WHERE te.id = ?`,
+          change.id,
+        );
+        return { change, row };
+      }));
+    });
 
-      // Notes live in a separate table and are only present if the user wrote any.
-      const note = await db.getFirstAsync<SyncExerciseNotesRow>(
-        'SELECT exercise_id, form_notes, machine_notes FROM user_exercise_notes WHERE user_id = ? AND exercise_id = ?',
-        session.user.id, row.exercise_id,
-      );
-      if (note) {
-        const { error } = await supabase.from('user_exercise_notes').upsert({
-          user_id: session.user.id,
-          exercise_id: note.exercise_id,
-          form_notes: note.form_notes,
-          machine_notes: note.machine_notes,
-        }, { onConflict: 'user_id,exercise_id' });
-        if (error) handleSyncError('pushTemplateExercise: notes', error);
+    for (const { change, row, order } of pending) {
+      if (!canContinue()) return;
+      try {
+        if (change.action === 'delete-template') {
+          const { error } = await supabase.from('templates').delete()
+            .eq('id', change.id).eq('user_id', session.user.id);
+          if (error) throw error;
+        } else if (change.action === 'order') {
+          await pushPendingTemplateOrder(change.template_id, order ?? []);
+        } else if (change.action === 'remove') {
+          const { error } = await supabase.from('template_exercises').delete()
+            .eq('id', change.id).eq('template_id', change.template_id);
+          if (error) throw error;
+        } else if (row) {
+          if (change.action === 'add' && !parentsPushed) {
+            await pushTemplateExerciseParents(db, row, session.user.id, canContinue);
+            if (!canContinue()) return;
+          }
+          await pushTemplateExerciseRow(row, change.revision === LEGACY_TEMPLATE_REVISION ? 'seed' : change.action, canContinue);
+        }
+
+        if (!canContinue()) return;
+        // A revision protects a new edit made while this request was in flight.
+        await runInTransaction(db, async () => {
+          if (!canContinue()) return;
+          if (change.action === 'delete-template') {
+            await db.runAsync('DELETE FROM template_deletions WHERE id = ?', change.id);
+          } else if (change.action === 'order') {
+            await db.runAsync(
+              'DELETE FROM template_order_changes WHERE template_id = ? AND revision = ?',
+              change.template_id, change.revision,
+            );
+          } else {
+            await db.runAsync(
+              'DELETE FROM template_exercise_changes WHERE id = ? AND revision = ?',
+              change.id, change.revision,
+            );
+          }
+        });
+      } catch (error) {
+        handleSyncError(`template change ${change.action}`, error);
       }
     }
+  });
+}
 
-    // 2. Template — may itself be local-only if it was just created.
-    const { error: tErr } = await supabase.from('templates').upsert({
-      id: row.template_id,
-      user_id: session.user.id,
-      name: row.template_name,
-    }, { onConflict: 'id' });
-    if (tErr) { handleSyncError('pushTemplateExercise: template', tErr); return false; }
-
-    // 3. The link row itself. sort_order IS included here (unlike the bulk push, which omits
-    //    it to avoid clobbering MCP reorders) because this row is brand new — its local
-    //    sort_order is the only value that exists.
-    const { error: teErr } = await supabase.from('template_exercises').upsert({
+async function pushTemplateExerciseRow(
+  row: PendingTemplateExerciseRow,
+  action: 'add' | 'defaults' | 'seed',
+  canContinue: () => boolean,
+): Promise<void> {
+  const defaults = {
+    default_sets: row.default_sets,
+    warmup_sets: row.warmup_sets,
+    rest_seconds: row.rest_seconds,
+  };
+  if (action === 'add' || action === 'seed') {
+    // Retrying an acknowledged insert must preserve any MCP reorder of that row.
+    const { data, error } = await supabase.from('template_exercises').upsert({
       id: row.id,
       template_id: row.template_id,
       exercise_id: row.exercise_id,
       sort_order: row.sort_order,
-      default_sets: row.default_sets,
-      warmup_sets: row.warmup_sets,
-      rest_seconds: row.rest_seconds,
-    }, { onConflict: 'id' });
-    if (teErr) { handleSyncError('pushTemplateExercise: template_exercise', teErr); return false; }
-
-    return true;
-  } catch (err) {
-    handleSyncError('pushTemplateExercise', err);
-    return false;
+      ...defaults,
+    }, { onConflict: 'id', ignoreDuplicates: true }).select('id');
+    if (error) throw error;
+    if (action === 'seed' || !canContinue() || data?.length !== 0) return;
+    // An empty result means the earlier insert already reached the server.
   }
+
+  // A defaults edit must never recreate membership deleted by MCP.
+  const { error } = await supabase.from('template_exercises').update(defaults)
+    .eq('id', row.id).eq('template_id', row.template_id);
+  if (error) throw error;
 }
 
-/** Push sort_order for a specific template to Supabase.
- *  Called after explicit reorder operations (drag-to-reorder, F5 template update).
- *  Separated from general sync to prevent stale sort_order from overwriting MCP changes. */
-export async function pushTemplateOrderToSupabase(templateId: string): Promise<void> {
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return;
-    const db = await getDb();
-    const rows = await db.getAllAsync<{ id: string; sort_order: number }>(
-      'SELECT id, sort_order FROM template_exercises WHERE template_id = ?', templateId
+async function pushTemplateExerciseParents(
+  db: Awaited<ReturnType<typeof getDb>>,
+  row: PendingTemplateExerciseRow,
+  userId: string,
+  canContinue: () => boolean,
+): Promise<void> {
+  // A global exercise already exists on the server.
+  if (row.exercise_user_id !== null) {
+    const exercise = await db.getFirstAsync<SyncExerciseRow>(
+      'SELECT id, user_id, name, type, muscle_groups, training_goal, description FROM exercises WHERE id = ?',
+      row.exercise_id,
     );
-    if (rows.length === 0) return;
-    // Individual updates — only sort_order should change; other columns are managed by general sync
-    const results = await Promise.all(rows.map(row =>
-      supabase.from('template_exercises').update({ sort_order: row.sort_order }).eq('id', row.id)
-    ));
-    for (const { error } of results) {
-      if (error) {
-        if (__DEV__) console.error('pushTemplateOrderToSupabase row error:', error);
-        Sentry.captureException(error);
-      }
+    if (!canContinue()) return;
+    if (exercise) {
+      const { error } = await supabase.from('exercises').upsert({
+        ...exercise,
+        user_id: userId,
+        muscle_groups: JSON.parse(exercise.muscle_groups || '[]'),
+      }, { onConflict: 'id', ignoreDuplicates: true });
+      if (error) throw error;
     }
-  } catch (e) {
-    if (__DEV__) console.error('pushTemplateOrderToSupabase error:', e);
-    Sentry.captureException(e);
+
+    await pushExerciseNotes(db, userId, canContinue, row.exercise_id)
+      .catch(error => handleSyncError('template exercise notes', error));
+  }
+
+  if (!canContinue()) return;
+  const { error } = await supabase.from('templates').upsert({
+    id: row.template_id,
+    user_id: userId,
+    name: row.template_name,
+  }, { onConflict: 'id', ignoreDuplicates: true });
+  if (error) throw error;
+}
+
+async function pushPendingTemplateOrder(templateId: string, rows: TemplateOrderRow[]): Promise<void> {
+  // Keep the template sync lane occupied until all requests settle, even if one fails.
+  const results = await Promise.allSettled(rows.map(async row => {
+    const { error } = await supabase.from('template_exercises').update({ sort_order: row.sort_order })
+      .eq('id', row.id).eq('template_id', templateId);
+    if (error) throw error;
+  }));
+  for (const result of results) {
+    if (result.status === 'rejected') throw result.reason;
   }
 }
 
-export async function deleteTemplateFromSupabase(templateId: string): Promise<void> {
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return;
-
-    const { error } = await supabase
-      .from('templates')
-      .delete()
-      .eq('id', templateId)
-      .eq('user_id', session.user.id);
-
-    if (error) { handleSyncError('deleteTemplate', error); }
-  } catch (err) {
-    handleSyncError('deleteTemplateFromSupabase', err);
-  }
-}
-
-export async function deleteTemplateExerciseFromSupabase(templateExerciseId: string): Promise<void> {
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return;
-
-    const { error } = await supabase
-      .from('template_exercises')
-      .delete()
-      .eq('id', templateExerciseId);
-
-    if (error) { handleSyncError('deleteTemplateExercise', error); }
-  } catch (err) {
-    handleSyncError('deleteTemplateExerciseFromSupabase', err);
-  }
+/** Retry a locally saved order after a template reorder or workout update. */
+export function pushTemplateOrderToSupabase(templateId: string): Promise<void> {
+  return syncPendingTemplateChanges({ action: 'order', templateId })
+    .catch(error => handleSyncError('pushTemplateOrderToSupabase', error));
 }
 
 export async function deleteUpcomingWorkoutFromSupabase(upcomingWorkoutId: string): Promise<void> {
@@ -609,6 +774,7 @@ interface PullTemplateExerciseRow {
 // ─── Pull Exercises & Templates from Supabase ───
 
 async function pullExercises(strict: boolean, expectedUserId?: string): Promise<void> {
+  const generation = authGeneration();
   const session = sessionForPull(
     await supabase.auth.getSession(),
     strict,
@@ -649,7 +815,8 @@ async function pullExercises(strict: boolean, expectedUserId?: string): Promise<
     }
   });
 
-  // Pull user's exercise notes
+  // A push acknowledged after this fetch started may be missing from the response.
+  const noteReadEpoch = exerciseNotePushEpoch;
   const { data: notes, error: notesErr } = await supabase
     .from('user_exercise_notes')
     .select('exercise_id, form_notes, machine_notes')
@@ -660,16 +827,26 @@ async function pullExercises(strict: boolean, expectedUserId?: string): Promise<
     handleSyncError('pull exercise notes', notesErr);
   } else if (notes && notes.length > 0) {
     await runInTransaction(db, async () => {
+      if (authGeneration() !== generation || exerciseNotePushEpoch !== noteReadEpoch) return;
       for (const n of notes) {
         await db.runAsync(
-          `INSERT INTO user_exercise_notes (user_id, exercise_id, form_notes, machine_notes)
-           VALUES (?, ?, ?, ?)
+          `INSERT INTO user_exercise_notes (user_id, exercise_id, form_notes, machine_notes, needs_sync_seed)
+           VALUES (?, ?, ?, ?, 0)
            ON CONFLICT(user_id, exercise_id) DO UPDATE SET
-             form_notes=excluded.form_notes, machine_notes=excluded.machine_notes`,
+             form_notes = CASE WHEN user_exercise_notes.form_notes_revision IS NULL
+               THEN excluded.form_notes ELSE user_exercise_notes.form_notes END,
+             machine_notes = CASE WHEN user_exercise_notes.machine_notes_revision IS NULL
+               THEN excluded.machine_notes ELSE user_exercise_notes.machine_notes END,
+             needs_sync_seed = 0`,
           session.user.id, n.exercise_id, n.form_notes ?? null, n.machine_notes ?? null,
         );
       }
     });
+  }
+
+  const canPush = () => authGeneration() === generation && isSyncReadyForGeneration(generation);
+  if (!strict && canPush()) {
+    pushExerciseNotes(db, session.user.id, canPush).catch(error => handleSyncError('retry exercise notes', error));
   }
 
   if (__DEV__) console.log('Pull exercises complete');
@@ -697,6 +874,8 @@ async function pullTemplates(strict: boolean, expectedUserId?: string): Promise<
   }
   if (!templates || templates.length === 0) return;
 
+  // Keep local-only templates. Absence alone cannot distinguish an offline creation
+  // from a template deleted on another client.
   const templateList = templates as PullTemplateRow[];
   const templateIds = templateList.map(t => t.id);
 
@@ -705,63 +884,69 @@ async function pullTemplates(strict: boolean, expectedUserId?: string): Promise<
     for (const t of templateList) {
       await db.runAsync(
         `INSERT INTO templates (id, user_id, name, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+         SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM template_deletions WHERE id = ?)
          ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name, updated_at=excluded.updated_at`,
-        t.id, t.user_id, t.name, t.created_at, t.updated_at,
+        t.id, t.user_id, t.name, t.created_at, t.updated_at, t.id,
       );
     }
   });
 
-  // Fetch all template_exercises in one query instead of per-template
-  const { data: allTemplateExercises, error: teErr } = await supabase
-    .from('template_exercises')
-    .select('*')
-    .in('template_id', templateIds)
-    .order('sort_order');
-
-  if (teErr) {
+  // Finish all child queries before deleting any local rows.
+  let allTemplateExercises: PullTemplateExerciseRow[];
+  try {
+    allTemplateExercises = await fetchChildRows('template_exercises', 'template_id', templateIds);
+  } catch (teErr) {
     if (strict) throw teErr;
     handleSyncError('pull template_exercises', teErr);
-  } else {
-    // Group by template_id
-    const teByTemplate = new Map<string, PullTemplateExerciseRow[]>();
-    for (const te of (allTemplateExercises ?? []) as PullTemplateExerciseRow[]) {
-      if (!teByTemplate.has(te.template_id)) teByTemplate.set(te.template_id, []);
-      teByTemplate.get(te.template_id)!.push(te);
-    }
-
-    await runInTransaction(db, async () => {
-      for (const t of templateList) {
-        const teList = teByTemplate.get(t.id) ?? [];
-
-        // Delete template_exercises removed by MCP.
-        //
-        // This is destructive to rows that exist only locally, so every path that inserts a
-        // template_exercise MUST push before a pull can run (see ExercisePickerScreen, which
-        // fires a sync after addExerciseToTemplate for exactly this reason). A locally-added
-        // row that has not reached Supabase yet is indistinguishable from one MCP deleted.
-        if (teList.length > 0) {
-          const placeholders = teList.map(() => '?').join(', ');
-          await db.runAsync(
-            `DELETE FROM template_exercises WHERE template_id = ? AND id NOT IN (${placeholders})`,
-            t.id, ...teList.map(te => te.id),
-          );
-        } else {
-          await db.runAsync('DELETE FROM template_exercises WHERE template_id = ?', t.id);
-        }
-
-        // Upsert each template_exercise, using Supabase rest_seconds + warmup_sets (MCP-editable)
-        for (const te of teList) {
-          await db.runAsync(
-            `INSERT INTO template_exercises (id, template_id, exercise_id, sort_order, default_sets, warmup_sets, rest_seconds)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET sort_order=excluded.sort_order, default_sets=excluded.default_sets, warmup_sets=excluded.warmup_sets, rest_seconds=excluded.rest_seconds`,
-            te.id, te.template_id, te.exercise_id, te.sort_order, te.default_sets, te.warmup_sets ?? 0, te.rest_seconds ?? 150,
-          );
-        }
-      }
-    });
+    return;
   }
+
+  const teByTemplate = new Map<string, PullTemplateExerciseRow[]>();
+  for (const te of allTemplateExercises) {
+    if (!teByTemplate.has(te.template_id)) teByTemplate.set(te.template_id, []);
+    teByTemplate.get(te.template_id)!.push(te);
+  }
+
+  await runInTransaction(db, async () => {
+    for (const t of templateList) {
+      const teList = teByTemplate.get(t.id)?.sort((a, b) => a.sort_order - b.sort_order) ?? [];
+
+      // Remote membership is authoritative unless a local insertion is still pending.
+      const keepPendingAdds = "AND id NOT IN (SELECT id FROM template_exercise_changes WHERE action = 'add')";
+      if (teList.length > 0) {
+        const placeholders = teList.map(() => '?').join(', ');
+        await db.runAsync(
+          `DELETE FROM template_exercises WHERE template_id = ? AND id NOT IN (${placeholders}) ${keepPendingAdds}`,
+          t.id, ...teList.map(te => te.id),
+        );
+      } else {
+        await db.runAsync(`DELETE FROM template_exercises WHERE template_id = ? ${keepPendingAdds}`, t.id);
+      }
+
+      // Preserve pending local order and append additions from the server by remote rank.
+      for (const te of teList) {
+        await db.runAsync(
+          `WITH incoming(id, template_id, exercise_id, sort_order, default_sets, warmup_sets, rest_seconds) AS (
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+           )
+           INSERT INTO template_exercises (id, template_id, exercise_id, sort_order, default_sets, warmup_sets, rest_seconds)
+           SELECT id, template_id, exercise_id,
+             CASE WHEN EXISTS (SELECT 1 FROM template_order_changes WHERE template_id=incoming.template_id)
+               THEN (SELECT COALESCE(MAX(sort_order) + 1, 0) FROM template_exercises WHERE template_id=incoming.template_id)
+               ELSE sort_order END,
+             default_sets, warmup_sets, rest_seconds
+           FROM incoming
+           WHERE NOT EXISTS (SELECT 1 FROM template_exercise_changes WHERE id=incoming.id AND revision <> '${LEGACY_TEMPLATE_REVISION}')
+             AND EXISTS (SELECT 1 FROM templates WHERE id=incoming.template_id)
+           ON CONFLICT(id) DO UPDATE SET
+             sort_order=CASE WHEN EXISTS (SELECT 1 FROM template_order_changes WHERE template_id=excluded.template_id)
+               THEN template_exercises.sort_order ELSE excluded.sort_order END,
+             default_sets=excluded.default_sets, warmup_sets=excluded.warmup_sets, rest_seconds=excluded.rest_seconds`,
+          te.id, te.template_id, te.exercise_id, te.sort_order, te.default_sets, te.warmup_sets ?? 0, te.rest_seconds ?? 150,
+        );
+      }
+    }
+  });
 
   if (__DEV__) console.log('Pull templates complete');
 }
@@ -789,12 +974,22 @@ function sessionForPull(
 
 export function pullExercisesAndTemplates(options: PullOptions = {}): Promise<void> {
   const strict = options.strict ?? false;
+  const generation = authGeneration();
   // A strict reconciliation must never inherit a best-effort pull that reported and swallowed
   // an error. Keep their in-flight contracts separate even though both are user-scoped.
   return dedupePull(`exercisesAndTemplates:${strict ? 'strict' : 'best-effort'}`, async () => {
     try {
       await pullExercises(strict, options.expectedUserId);   // exercises first (FK dependency)
-      await pullTemplates(strict, options.expectedUserId);
+      await serializeTemplateMembershipSync(async () => {
+        if (authGeneration() !== generation) {
+          if (strict) throw new Error('Template pull was superseded by an account change');
+          return;
+        }
+        await pullTemplates(strict, options.expectedUserId);
+      });
+      if (!strict && authGeneration() === generation) {
+        syncTemplateExerciseChanges().catch(error => handleSyncError('retry template changes', error));
+      }
     } catch (err) {
       if (strict) throw err;
       handleSyncError('pullExercisesAndTemplates', err);
@@ -917,23 +1112,13 @@ async function pullWorkoutHistoryInner(strict: boolean, expectedUserId?: string)
 
     if (workouts.length === 0) return;
 
-    // Fetch workout_sets for those workouts in chunks to stay under PostgREST's
-    // URL length cap (~8KB; 200 UUIDs at 36 chars each can exceed it).
-    const workoutIds = workouts.map(w => w.id);
-    const allSets: PullWorkoutSetRow[] = [];
-    for (let i = 0; i < workoutIds.length; i += IN_CHUNK_SIZE) {
-      const chunk = workoutIds.slice(i, i + IN_CHUNK_SIZE);
-      const { data: chunkSets, error: chunkErr } = await supabase
-        .from('workout_sets')
-        .select('*')
-        .in('workout_id', chunk);
-
-      if (chunkErr) {
-        if (strict) throw chunkErr;
-        handleSyncError('pull workout_sets', chunkErr);
-        return;
-      }
-      if (chunkSets) allSets.push(...(chunkSets as PullWorkoutSetRow[]));
+    let allSets: PullWorkoutSetRow[];
+    try {
+      allSets = await fetchChildRows('workout_sets', 'workout_id', workouts.map(w => w.id));
+    } catch (setsError) {
+      if (strict) throw setsError;
+      handleSyncError('pull workout_sets', setsError);
+      return;
     }
 
     // Drop sets referencing an exercise that isn't present locally. foreign_keys = ON, and
@@ -966,10 +1151,10 @@ async function pullWorkoutHistoryInner(strict: boolean, expectedUserId?: string)
         for (const w of chunk) {
           await db.runAsync(
           `INSERT INTO workouts (id, user_id, template_id, upcoming_workout_id, started_at, finished_at, coach_notes, exercise_coach_notes, session_notes, planned_exercise_ids)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, (SELECT id FROM templates WHERE id = ?), ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              user_id=excluded.user_id, template_id=excluded.template_id,
-             upcoming_workout_id=excluded.upcoming_workout_id,
+             upcoming_workout_id=COALESCE(excluded.upcoming_workout_id, workouts.upcoming_workout_id),
              started_at=excluded.started_at, finished_at=excluded.finished_at,
              coach_notes=excluded.coach_notes, exercise_coach_notes=excluded.exercise_coach_notes, session_notes=excluded.session_notes,
              planned_exercise_ids=excluded.planned_exercise_ids`,
@@ -1021,6 +1206,7 @@ export function pullUpcomingWorkoutStrict(expectedUserId: string): Promise<void>
 
 async function pullUpcomingWorkoutInner(strict: boolean, expectedUserId?: string): Promise<void> {
   try {
+    const generation = authGeneration();
     const session = sessionForPull(
       await supabase.auth.getSession(),
       strict,
@@ -1049,7 +1235,12 @@ async function pullUpcomingWorkoutInner(strict: boolean, expectedUserId?: string
     // with zero sets), which getUpcomingWorkoutForToday still advertises — so the user could
     // start an AI-planned workout that opens completely empty.
     if (!workouts || workouts.length === 0) {
-      await clearLocalUpcomingWorkout();
+      await runInTransaction(db, async () => {
+        if (authGeneration() !== generation) throw new Error('Upcoming workout pull was superseded');
+        await db.runAsync('DELETE FROM upcoming_workout_sets');
+        await db.runAsync('DELETE FROM upcoming_workout_exercises');
+        await db.runAsync('DELETE FROM upcoming_workouts');
+      });
       return;
     }
 
@@ -1088,6 +1279,7 @@ async function pullUpcomingWorkoutInner(strict: boolean, expectedUserId?: string
 
     // Every fetch succeeded — now swap local state atomically.
     await runInTransaction(db, async () => {
+      if (authGeneration() !== generation) throw new Error('Upcoming workout pull was superseded');
       // Deletes are inlined rather than calling clearLocalUpcomingWorkout(): that helper
       // opens its own withTransactionAsync, and SQLite rejects a nested transaction.
       await db.runAsync('DELETE FROM upcoming_workout_sets');
@@ -1095,7 +1287,7 @@ async function pullUpcomingWorkoutInner(strict: boolean, expectedUserId?: string
       await db.runAsync('DELETE FROM upcoming_workouts');
 
       await db.runAsync(
-        'INSERT INTO upcoming_workouts (id, date, template_id, notes, created_at) VALUES (?, ?, ?, ?, ?)',
+        'INSERT INTO upcoming_workouts (id, date, template_id, notes, created_at) VALUES (?, ?, (SELECT id FROM templates WHERE id = ?), ?, ?)',
         workout.id, workout.date, workout.template_id, workout.notes, workout.created_at,
       );
 

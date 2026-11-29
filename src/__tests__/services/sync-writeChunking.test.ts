@@ -88,10 +88,11 @@ describe('pullWorkoutHistory write-phase chunking', () => {
     });
 
     const setsBuilder = {
-      select: jest.fn().mockReturnValue({
-        in: jest.fn((_field: string, ids: string[]) =>
-          Promise.resolve({ data: allSets.filter((s) => ids.includes(s.workout_id)), error: null }),
-        ),
+      select: () => ({
+        in: (_field: string, ids: string[]) => {
+          const data = allSets.filter((s) => ids.includes(s.workout_id));
+          return { order: () => ({ limit: async () => ({ data, error: null, count: data.length }) }) };
+        },
       }),
     };
 

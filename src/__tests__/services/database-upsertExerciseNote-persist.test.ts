@@ -36,6 +36,9 @@ function replayNoteWrites(): DatabaseSync {
       exercise_id TEXT NOT NULL,
       form_notes TEXT,
       machine_notes TEXT,
+      form_notes_revision TEXT,
+      machine_notes_revision TEXT,
+      needs_sync_seed INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY (user_id, exercise_id)
     )
   `);
@@ -80,6 +83,22 @@ describe('upsertExerciseNote — value actually persists', () => {
       form_notes: null,
       machine_notes: 'seat 4, pin 6',
     });
+  });
+
+  it('records an explicit clear as a pending edit without marking its sibling', async () => {
+    await db.upsertExerciseNote('ex-1', 'machine_notes', null);
+    const real = replayNoteWrites();
+    try {
+      const row = real.prepare('SELECT * FROM user_exercise_notes').get();
+      expect(row).toMatchObject({
+        form_notes_revision: null,
+        machine_notes: null,
+        machine_notes_revision: expect.any(String),
+        needs_sync_seed: 0,
+      });
+    } finally {
+      real.close();
+    }
   });
 
   it('writing one note field does not clobber the other', async () => {

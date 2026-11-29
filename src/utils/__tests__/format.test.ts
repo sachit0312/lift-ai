@@ -13,6 +13,10 @@ describe('formatDuration', () => {
     expect(formatDuration('2026-01-01T10:00:00Z', '2026-01-01T11:30:00Z')).toBe('1h 30m');
   });
 
+  it('interprets legacy SQLite finish timestamps as UTC', () => {
+    expect(formatDuration('2026-01-15T02:10:00-08:00', '2026-01-15 11:15:00')).toBe('1h 5m');
+  });
+
   it('returns 0m when start and finish are the same', () => {
     expect(formatDuration('2026-01-01T10:00:00Z', '2026-01-01T10:00:00Z')).toBe('0m');
   });

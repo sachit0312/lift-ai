@@ -59,6 +59,14 @@ function setRow(id: string, exerciseId: string) {
   };
 }
 
+function buildSetsQuery(sets: ReturnType<typeof setRow>[]) {
+  return {
+    select: () => ({
+      in: () => ({ order: () => ({ limit: async () => ({ data: sets, error: null, count: sets.length }) }) }),
+    }),
+  };
+}
+
 /** Single-page `workouts` query chain — returns `rows` once, then empty (ends pagination). */
 function buildWorkoutsQuery(rows: any[]) {
   let page = 0;
@@ -92,7 +100,7 @@ describe('pullWorkoutHistory FK pre-filter on workout_sets', () => {
       setRow('ws-2', 'ex-orphan'), // must be dropped — no local exercise row
       setRow('ws-3', 'ex-2'),
     ];
-    const setsBuilder = { select: jest.fn().mockReturnValue({ in: jest.fn().mockResolvedValue({ data: sets, error: null }) }) };
+    const setsBuilder = buildSetsQuery(sets);
 
     mockFrom.mockImplementation((table: string) => {
       if (table === 'workouts') return workoutsBuilder;
@@ -118,7 +126,7 @@ describe('pullWorkoutHistory FK pre-filter on workout_sets', () => {
 
     const workoutsBuilder = buildWorkoutsQuery([workoutRow('w-1')]);
     const sets = [setRow('ws-1', 'ex-1'), setRow('ws-2', 'ex-2')];
-    const setsBuilder = { select: jest.fn().mockReturnValue({ in: jest.fn().mockResolvedValue({ data: sets, error: null }) }) };
+    const setsBuilder = buildSetsQuery(sets);
 
     mockFrom.mockImplementation((table: string) => {
       if (table === 'workouts') return workoutsBuilder;
@@ -138,7 +146,7 @@ describe('pullWorkoutHistory FK pre-filter on workout_sets', () => {
 
     const workoutsBuilder = buildWorkoutsQuery([workoutRow('w-1')]);
     const sets = [setRow('ws-1', 'ex-1'), setRow('ws-2', 'ex-2')];
-    const setsBuilder = { select: jest.fn().mockReturnValue({ in: jest.fn().mockResolvedValue({ data: sets, error: null }) }) };
+    const setsBuilder = buildSetsQuery(sets);
 
     mockFrom.mockImplementation((table: string) => {
       if (table === 'workouts') return workoutsBuilder;

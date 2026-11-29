@@ -2,7 +2,6 @@ import { renderHook, act } from '@testing-library/react-native';
 import { LayoutAnimation } from 'react-native';
 import { useSetCompletion } from '../useSetCompletion';
 import type { ExerciseBlock, LocalSet } from '../../types/workout';
-import type { Exercise, UpcomingWorkoutExercise, UpcomingWorkoutSet } from '../../types/database';
 import { createMockExercise } from '../../__tests__/helpers/factories';
 
 // ─── Mocks ───
@@ -36,7 +35,7 @@ function makeSet(overrides: Partial<LocalSet> = {}): LocalSet {
 }
 
 /** Create an ExerciseBlock with N sets, first `completedCount` marked complete */
-function makeBlock(
+function buildBlock(
   name: string,
   totalSets: number = 3,
   completedCount: number = 0,
@@ -62,15 +61,15 @@ function makeBlock(
 }
 
 /** Create a fully-completed block (all sets done) */
+const makeBlock = buildBlock;
 function makeCompletedBlock(name: string, totalSets: number = 3): ExerciseBlock {
   return makeBlock(name, totalSets, totalSets);
 }
 
 /** Standard hook setup returning everything needed for assertions */
-function setup(initialBlocks: ExerciseBlock[]) {
+function setup(initialBlocks: ExerciseBlock[], hasActiveRest?: () => boolean) {
   const blocksRef = { current: initialBlocks };
   const setExerciseBlocks = jest.fn();
-  const upcomingTargetsRef = { current: null as (UpcomingWorkoutExercise & { exercise: Exercise; sets: UpcomingWorkoutSet[] })[] | null };
   const prSetIdsRef = { current: new Set<string>() };
   const originalBestE1RMRef = { current: new Map<string, number | undefined>() };
   const currentBestE1RMRef = { current: new Map<string, number | undefined>() };
@@ -84,13 +83,13 @@ function setup(initialBlocks: ExerciseBlock[]) {
   const { result } = renderHook(() => useSetCompletion({
     blocksRef,
     setExerciseBlocks,
-    upcomingTargetsRef,
     prSetIdsRef,
     originalBestE1RMRef,
     currentBestE1RMRef,
     lastActiveBlockRef,
     workoutRef: { current: null },
     startRestTimer,
+    hasActiveRest,
     syncWidgetState,
     onConfetti,
   }));
@@ -129,6 +128,20 @@ afterEach(() => {
 });
 
 describe('useSetCompletion – auto-reorder', () => {
+  function makeBlock(...args: Parameters<typeof buildBlock>) {
+    const block = buildBlock(...args);
+    block.sets = block.sets.map(set => set.is_completed ? set : {
+      ...set, target_weight: Number(set.weight), target_reps: Number(set.reps), weight: '', reps: '',
+    });
+    return block;
+  }
+  it('keeps an earlier exercise with a typed weight ahead even before its first checkbox', () => {
+    const blocks = [makeBlock('A'), makeBlock('B'), makeBlock('C')];
+    blocks[0].sets[0].weight = '50';
+    const { result, applyStateUpdate } = setup(blocks);
+    act(() => result.current.handleToggleComplete(2, 0));
+    expect(names(applyStateUpdate(blocks))).toEqual(['A', 'C', 'B']);
+  });
   it('moves exercise from bottom to top when no blocks are completed', () => {
     const blocks = [makeBlock('A'), makeBlock('B'), makeBlock('C'), makeBlock('D')];
     const { result, setExerciseBlocks, applyStateUpdate } = setup(blocks);
@@ -215,7 +228,7 @@ describe('useSetCompletion – auto-reorder', () => {
     expect(newBlocks[1].sets[0].is_completed).toBe(false);
   });
 
-  it('moves exercise to position 0 when first block is in-progress (not fully completed)', () => {
+  it('keeps the earlier partially completed exercise ahead of the new one', () => {
     // A has 1/3 sets done (in-progress, NOT fully completed)
     const blocks = [
       makeBlock('A', 3, 1),
@@ -230,8 +243,8 @@ describe('useSetCompletion – auto-reorder', () => {
     });
 
     const newBlocks = applyStateUpdate(blocks);
-    // preCheckCompleted = 0 (A is NOT fully complete), so D goes to 0
-    expect(names(newBlocks)).toEqual(['D', 'A', 'B', 'C']);
+    expect(names(newBlocks)).toEqual(['A', 'D', 'B', 'C']);
+    expect(newBlocks[1].sets.every(set => set.exercise_order === 2)).toBe(true);
   });
 
   it('handles sequential reorders — each new exercise goes to top of incomplete', () => {
@@ -247,10 +260,10 @@ describe('useSetCompletion – auto-reorder', () => {
     blocksRef.current = after1;
     setExerciseBlocks.mockClear();
 
-    // Step 2: Complete first set of D (now at index 4) → D moves to 0
+    // D goes directly after E, the first exercise actually started.
     act(() => { result.current.handleToggleComplete(4, 0); });
     const after2 = applyStateUpdate(after1);
-    expect(names(after2)).toEqual(['D', 'E', 'A', 'B', 'C']);
+    expect(names(after2)).toEqual(['E', 'D', 'A', 'B', 'C']);
   });
 
   it('respects completed blocks during sequential reorders', () => {
@@ -274,7 +287,7 @@ describe('useSetCompletion – auto-reorder', () => {
     // Step 2: Complete first set of C (now at index 3) → C goes to position 1
     act(() => { result.current.handleToggleComplete(3, 0); });
     const after2 = applyStateUpdate(after1);
-    expect(names(after2)).toEqual(['A', 'C', 'D', 'B']);
+    expect(names(after2)).toEqual(['A', 'D', 'C', 'B']);
   });
 
   it('reorders the intended exercise when an earlier completed block is removed before the queued update runs', () => {
@@ -423,7 +436,6 @@ describe('useSetCompletion – completion & validation', () => {
     const { result, unmount } = renderHook(() => useSetCompletion({
       blocksRef: { current: blocks },
       setExerciseBlocks: jest.fn(),
-      upcomingTargetsRef: { current: null },
       prSetIdsRef: { current: new Set<string>() },
       originalBestE1RMRef: { current: new Map<string, number | undefined>() },
       currentBestE1RMRef: { current: new Map<string, number | undefined>() },
@@ -487,6 +499,20 @@ describe('useSetCompletion – completion & validation', () => {
     expect(syncedBlocks[0].sets[0].is_completed).toBe(true);
   });
 
+  it('keeps another exercise rest running when a missed set is logged', () => {
+    const blocks = [
+      makeBlock('Bench Press', 2, 0, { restEnabled: true, restSeconds: 90 }),
+      makeBlock('Seated Cable Row', 2, 1, { restEnabled: true, restSeconds: 120 }),
+    ];
+    const { result, startRestTimer, syncWidgetState } = setup(blocks, () => true);
+
+    act(() => result.current.handleToggleComplete(0, 0));
+
+    expect(startRestTimer).not.toHaveBeenCalled();
+    expect(syncWidgetState).toHaveBeenCalledTimes(1);
+    expect(syncWidgetState.mock.calls[0]).toHaveLength(1);
+  });
+
   it('syncs widget state when rest not enabled', () => {
     const blocks = [makeBlock('A', 3, 0, { restEnabled: false })];
     const { result, syncWidgetState, startRestTimer } = setup(blocks);
@@ -503,53 +529,25 @@ describe('useSetCompletion – completion & validation', () => {
 describe('useSetCompletion – auto-fill', () => {
   it('fills weight from upcoming target on completion', () => {
     const blocks = [makeBlock('A')];
-    blocks[0].sets[0] = { ...blocks[0].sets[0], weight: '', reps: '10' };
-
-    const targetExercise = {
-      id: 'ue-1',
-      upcoming_workout_id: 'uw-1',
-      exercise_id: blocks[0].exercise.id,
-      order: 1,
-      rest_seconds: 90,
-      notes: null,
-      exercise: blocks[0].exercise,
-      sets: [{ id: 'us-1', upcoming_exercise_id: 'ue-1', set_number: 1, target_weight: 200, target_reps: 8 }],
-    };
-
-    // Setup with upcoming targets
-    const blocksRef = { current: blocks };
-    const setExerciseBlocks = jest.fn();
-    const { result } = renderHook(() => useSetCompletion({
-      blocksRef,
-      setExerciseBlocks,
-      upcomingTargetsRef: { current: [targetExercise] as any },
-      prSetIdsRef: { current: new Set<string>() },
-      originalBestE1RMRef: { current: new Map<string, number | undefined>() },
-      currentBestE1RMRef: { current: new Map<string, number | undefined>() },
-      lastActiveBlockRef: { current: 0 },
-      workoutRef: { current: null },
-      startRestTimer: jest.fn(),
-      syncWidgetState: jest.fn(),
-      onConfetti: jest.fn(),
-    }));
+    blocks[0].sets[0] = { ...blocks[0].sets[0], weight: '', reps: '10', target_weight: 200, target_reps: 8 };
+    const { result, applyStateUpdate } = setup(blocks);
 
     act(() => {
       result.current.handleToggleComplete(0, 0);
     });
 
-    const updater = setExerciseBlocks.mock.calls[0][0];
-    const newBlocks = updater(blocks);
+    const newBlocks = applyStateUpdate(blocks);
     expect(newBlocks[0].sets[0].weight).toBe('200');
+    expect(newBlocks[0].sets[0].reps).toBe('10');
     expect(newBlocks[0].sets[0].is_completed).toBe(true);
   });
 
   it('fills weight from previous data when no target', () => {
-    const blocks = [makeBlock('A')];
+    const blocks = [makeBlock('A', 3, 0, { previousSets: [{ tag: 'working', weight: 185, reps: 8 }] })];
     blocks[0].sets[0] = {
       ...blocks[0].sets[0],
       weight: '',
       reps: '10',
-      previous: { weight: 185, reps: 8 },
     };
     const { result, applyStateUpdate } = setup(blocks);
 
@@ -562,12 +560,11 @@ describe('useSetCompletion – auto-fill', () => {
   });
 
   it('does not overwrite user-entered weight', () => {
-    const blocks = [makeBlock('A')];
+    const blocks = [makeBlock('A', 3, 0, { previousSets: [{ tag: 'working', weight: 185, reps: 8 }] })];
     blocks[0].sets[0] = {
       ...blocks[0].sets[0],
       weight: '225', // User already entered this
       reps: '10',
-      previous: { weight: 185, reps: 8 },
     };
     const { result, applyStateUpdate } = setup(blocks);
 

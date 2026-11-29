@@ -15,9 +15,11 @@ describe('Batch 6 Task 6: updateTemplateExerciseOrder batched UPDATE', () => {
     __mockDb.runAsync.mockResolvedValue({ changes: 0 } as any);
     __mockDb.execAsync.mockResolvedValue(undefined);
     __mockDb.getFirstAsync.mockResolvedValue(null);
+    __mockDb.getAllAsync.mockResolvedValue([{ id: 'b' }, { id: 'a' }]);
   });
 
   it('issues exactly ONE UPDATE for N ordered IDs', async () => {
+    __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'c' }, { id: 'b' }, { id: 'a' }]);
     await updateTemplateExerciseOrder('t1', ['a', 'b', 'c']);
 
     const updateCalls = __mockDb.runAsync.mock.calls.filter((call: unknown[]) =>
@@ -56,6 +58,7 @@ describe('Batch 6 Task 6: updateTemplateExerciseOrder batched UPDATE', () => {
 
   it('chunks input at MAX_PER_CHUNK = 300 (301 entries → 2 calls) with cross-chunk index continuity', async () => {
     const orderedIds = Array.from({ length: 301 }, (_, i) => `e${i}`);
+    __mockDb.getAllAsync.mockResolvedValueOnce([...orderedIds].reverse().map(id => ({ id })));
     await updateTemplateExerciseOrder('t1', orderedIds);
 
     const updateCalls = __mockDb.runAsync.mock.calls.filter((call: unknown[]) =>
@@ -68,5 +71,23 @@ describe('Batch 6 Task 6: updateTemplateExerciseOrder batched UPDATE', () => {
     // Binds: [id0, 300, id1, 301, ...] — id of first entry in chunk 2 followed by 300
     expect(secondCall[1]).toBe('e300');
     expect(secondCall[2]).toBe(300);
+  });
+
+  it('keeps new members from a stale drag list and queues the order', async () => {
+    __mockDb.getAllAsync.mockResolvedValueOnce([{ id: 'b' }, { id: 'new' }, { id: 'a' }]);
+    await updateTemplateExerciseOrder('t1', ['a', 'b', 'removed']);
+
+    expect(__mockDb.runAsync).toHaveBeenCalledWith(
+      expect.stringContaining('UPDATE template_exercises SET sort_order'),
+      'a', 0, 'b', 1, 'new', 2, 'a', 'b', 'new', 't1',
+    );
+    expect(__mockDb.runAsync).toHaveBeenCalledWith(
+      expect.stringContaining('INSERT INTO template_order_changes'), 't1', expect.any(String),
+    );
+  });
+
+  it('does not queue a no-op drag', async () => {
+    await updateTemplateExerciseOrder('t1', ['b', 'a']);
+    expect(__mockDb.runAsync).not.toHaveBeenCalled();
   });
 });

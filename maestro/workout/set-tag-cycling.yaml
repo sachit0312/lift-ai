@@ -1,48 +1,35 @@
 appId: com.sachitgoyal.liftai
 ---
-# Set tag cycling: tap set number to cycle through tags
-
-- runFlow: ../workout/start-empty.yaml
-
-# Search and select Bench Press
+- runFlow: start-empty.yaml
 - tapOn:
-    id: "exercise-search"
-- inputText: "Bench"
-- hideKeyboard
+    id: exercise-search
+- inputText: Bench
 - tapOn:
-    id: "exercise-item-Bench-Press"
-
-# Wait for exercise block to appear
-- waitForAnimationToEnd
-
-# Tap set number to cycle: working → warmup (W)
+    id: exercise-item-Bench-Press
+- extendedWaitUntil:
+    visible:
+      id: set-tag-0-0
+    timeout: 10000
 - tapOn:
-    id: "set-tag-0-0"
-
-# Verify W badge appears
-- assertVisible:
-    text: "W"
-
-# Tap again: warmup → failure (F)
+    id: set-tag-0-0
+- assertVisible: Set 1, warmup.*
 - tapOn:
-    id: "set-tag-0-0"
-
-# Verify F badge appears
-- assertVisible:
-    text: "F"
-
-# Tap again: failure → drop (D)
+    id: set-tag-0-0
+- assertVisible: Set 1, failure.*
 - tapOn:
-    id: "set-tag-0-0"
-
-# Verify D badge appears
-- assertVisible:
-    text: "D"
-
-# Tap again: drop → working (back to number)
+    id: set-tag-0-0
+- assertVisible: Set 1, drop.*
 - tapOn:
-    id: "set-tag-0-0"
-
-# Verify badges are gone (back to set number "1")
-- assertVisible:
-    text: "1"
+    id: set-tag-0-0
+- assertVisible: Set 1, working.*
+- tapOn:
+    id: rpe-0-0
+- tapOn:
+    id: rpe-choice-10
+- assertVisible: Set 1, failure.*
+- tapOn:
+    id: rpe-0-0
+- tapOn:
+    id: rpe-choice-8
+- assertVisible: Set 1, working.*
+- runFlow: ../setup/discard-active.yaml

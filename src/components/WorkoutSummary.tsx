@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, ScrollView } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import type { TemplateUpdatePlan } from '../utils/setDiff';
@@ -34,17 +34,18 @@ export default function WorkoutSummary({
 }: WorkoutSummaryProps) {
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
-      <View style={styles.summaryContainer}>
-        <Ionicons name="checkmark-circle" size={64} color={colors.success} style={{ alignSelf: 'center', marginBottom: spacing.md }} />
-        <Text style={styles.summaryTitle}>Workout Complete!</Text>
+      <ScrollView contentContainerStyle={styles.summaryContainer}>
+        <View style={styles.savedMark}><Ionicons name="checkmark" size={23} color={colors.background} /></View>
+        <Text style={styles.summaryTitle}>Workout saved</Text>
+        <Text style={styles.summarySubtitle}>View your sets in Progress → Journal.</Text>
         <View style={styles.summaryCard}>
-          <SummaryStat label="Duration" value={summaryStats.duration} icon="time-outline" />
+          <SummaryStat label="Time trained" value={summaryStats.duration} icon="time-outline" />
           <SummaryStat label="Exercises" value={String(summaryStats.exercises)} icon="barbell-outline" />
           <SummaryStat label="Sets" value={String(summaryStats.sets)} icon="layers-outline" />
         </View>
         {templateUpdatePlan && (
           <View style={styles.templateUpdateSection}>
-            <Text style={styles.templateUpdateTitle}>Template Changes Detected</Text>
+            <Text style={styles.templateUpdateTitle}>Routine changes</Text>
             <View style={styles.templateUpdateCard}>
               {templateChangeDescriptions.map((desc) => (
                 <View key={desc} style={styles.templateChangeRow}>
@@ -59,15 +60,14 @@ export default function WorkoutSummary({
               ))}
             </View>
             <TouchableOpacity style={styles.updateTemplateBtn} onPress={onUpdateTemplate}>
-              <Ionicons name="sync" size={18} color={colors.white} style={{ marginRight: spacing.sm }} />
-              <Text style={styles.updateTemplateBtnText}>Update Template</Text>
+              <Text style={styles.updateTemplateBtnText}>Update routine</Text>
             </TouchableOpacity>
           </View>
         )}
         <TouchableOpacity style={styles.primaryBtn} onPress={onDismiss}>
           <Text style={styles.primaryBtnText}>Done</Text>
         </TouchableOpacity>
-      </View>
+      </ScrollView>
     </SafeAreaView>
   );
 }
@@ -78,28 +78,42 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
   },
   summaryContainer: {
-    flex: 1,
+    flexGrow: 1,
     justifyContent: 'center',
-    padding: spacing.lg,
+    paddingHorizontal: layout.screenPaddingH,
+    paddingVertical: spacing.xxl,
+  },
+  savedMark: {
+    width: 48,
+    height: 48,
+    borderRadius: borderRadius.full,
+    backgroundColor: colors.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: spacing.lg,
   },
   summaryTitle: {
     color: colors.text,
     fontSize: fontSize.xxl,
-    fontWeight: fontWeight.bold,
-    textAlign: 'center',
-    marginBottom: spacing.lg,
+    fontWeight: fontWeight.semibold,
+    marginBottom: spacing.xs,
+  },
+  summarySubtitle: {
+    color: colors.textSecondary,
+    fontSize: fontSize.md,
+    marginBottom: spacing.xl,
   },
   summaryCard: {
-    backgroundColor: colors.surface,
-    borderRadius: borderRadius.lg,
-    padding: spacing.lg,
-    marginBottom: spacing.md,
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: colors.border,
+    marginBottom: spacing.xl,
   },
   summaryStatRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: spacing.sm,
+    paddingVertical: spacing.md,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
@@ -113,7 +127,7 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.bold,
   },
   templateUpdateSection: {
-    marginBottom: spacing.md,
+    marginBottom: spacing.xl,
   },
   templateUpdateTitle: {
     color: colors.text,
@@ -122,11 +136,10 @@ const styles = StyleSheet.create({
     marginBottom: spacing.sm,
   },
   templateUpdateCard: {
-    backgroundColor: colors.primaryMuted,
-    borderRadius: borderRadius.md,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.primaryBorderSubtle,
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: colors.border,
+    paddingVertical: spacing.sm,
     marginBottom: spacing.md,
   },
   templateChangeRow: {
@@ -140,30 +153,32 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   updateTemplateBtn: {
-    backgroundColor: colors.primary,
+    backgroundColor: colors.surface,
     paddingVertical: spacing.sm,
     paddingHorizontal: spacing.md,
-    borderRadius: borderRadius.md,
+    borderRadius: borderRadius.sm,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: layout.buttonHeightSm,
+    minHeight: layout.touchMin,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
   updateTemplateBtnText: {
-    color: colors.white,
+    color: colors.text,
     fontSize: fontSize.md,
     fontWeight: fontWeight.bold,
   },
   primaryBtn: {
     backgroundColor: colors.primary,
     paddingVertical: spacing.md,
-    borderRadius: borderRadius.lg,
+    borderRadius: borderRadius.sm,
     alignItems: 'center',
     minHeight: layout.buttonHeight,
     justifyContent: 'center',
   },
   primaryBtnText: {
-    color: colors.white,
+    color: colors.background,
     fontSize: fontSize.md,
     fontWeight: fontWeight.bold,
   },

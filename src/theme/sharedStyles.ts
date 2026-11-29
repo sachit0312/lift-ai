@@ -63,7 +63,7 @@ export const modalStyles = StyleSheet.create({
     justifyContent: 'center',
   },
   confirmText: {
-    color: colors.white,
+    color: colors.background,
     fontSize: fontSize.md,
     fontWeight: fontWeight.semibold,
   },

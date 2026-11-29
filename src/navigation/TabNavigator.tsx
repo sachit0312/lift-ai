@@ -1,6 +1,6 @@
 import React, { Suspense } from 'react';
-import { View, ActivityIndicator, StyleSheet } from 'react-native';
-import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+import { View, ActivityIndicator, StyleSheet, TouchableOpacity, Text } from 'react-native';
+import { createBottomTabNavigator, type BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, fontSize } from '../theme';
@@ -61,33 +61,59 @@ export type TemplatesStackParamList = {
   ExercisePicker: { templateId: string };
 };
 
-const Tab = createBottomTabNavigator();
+type Tabs = {
+  Workout: { startTemplate?: { id: string; requestId: string } } | undefined;
+  Templates: undefined;
+  Exercises: undefined;
+  History: undefined;
+  Profile: undefined;
+};
+const Tab = createBottomTabNavigator<Tabs>();
 const Stack = createNativeStackNavigator<TemplatesStackParamList>();
 
-function TemplatesStack() {
+function TrainTab({ navigation, route }: BottomTabScreenProps<Tabs, 'Workout'>) {
+  return <WorkoutScreen
+    startTemplateRequest={route.params?.startTemplate}
+    onStartTemplateHandled={() => navigation.setParams({ startTemplate: undefined })}
+    onOpenRoutines={() => navigation.navigate('Templates')}
+    onOpenAccount={() => navigation.navigate('Profile')}
+  />;
+}
+
+function BackToTrain({ onPress }: { onPress: () => void }) {
+  return <TouchableOpacity accessibilityRole="button" accessibilityLabel="Back to Train" testID="back-to-train"
+    onPress={onPress} style={{ flexDirection: 'row', alignItems: 'center', minHeight: 44, paddingHorizontal: 8 }}>
+    <Ionicons name="chevron-back" color={colors.primary} size={20} />
+    <Text style={{ color: colors.primary }}>Train</Text>
+  </TouchableOpacity>;
+}
+
+function TemplatesStack({ navigation }: BottomTabScreenProps<Tabs, 'Templates'>) {
   return (
     <Stack.Navigator
       screenOptions={{
         headerStyle: { backgroundColor: colors.surface },
         headerTintColor: colors.text,
         headerTitleStyle: { fontSize: fontSize.lg },
+        headerShadowVisible: false,
+        headerBackButtonDisplayMode: 'minimal',
         contentStyle: { backgroundColor: colors.background },
       }}
     >
       <Stack.Screen
         name="TemplatesList"
         component={TemplatesScreen}
-        options={{ title: 'Templates' }}
+        options={{ title: '', headerLeft: () => <BackToTrain onPress={() => navigation.navigate('Workout')} /> }}
       />
       <Stack.Screen
         name="TemplateDetail"
         component={TemplateDetailScreen}
-        options={({ route }) => ({ title: route.params.templateName })}
+        options={{ title: 'Routine' }}
       />
       <Stack.Screen
         name="ExercisePicker"
         component={ExercisePickerScreen}
-        options={{ title: 'Add Exercise' }}
+        options={{ title: 'Add exercise' }}
       />
     </Stack.Navigator>
   );
@@ -98,7 +124,7 @@ const tabIcon = (route: string, focused: boolean): keyof typeof Ionicons.glyphMa
     Workout: ['barbell', 'barbell-outline'],
     Templates: ['documents', 'documents-outline'],
     Exercises: ['fitness', 'fitness-outline'],
-    History: ['time', 'time-outline'],
+    History: ['trending-up', 'trending-up-outline'],
     Profile: ['person', 'person-outline'],
   };
   const [active, inactive] = icons[route] ?? ['ellipse', 'ellipse-outline'];
@@ -120,7 +146,7 @@ export default function TabNavigator() {
         tabBarActiveTintColor: colors.primary,
         tabBarInactiveTintColor: colors.textMuted,
         tabBarStyle: {
-          backgroundColor: colors.surface,
+          backgroundColor: colors.background,
           borderTopColor: colors.border,
           borderTopWidth: 1,
         },
@@ -129,11 +155,18 @@ export default function TabNavigator() {
         },
       })}
     >
-      <Tab.Screen name="Workout" component={WorkoutScreen} />
-      <Tab.Screen name="Templates" component={TemplatesStack} />
-      <Tab.Screen name="Exercises" component={ExercisesTab} />
-      <Tab.Screen name="History" component={HistoryTab} />
-      <Tab.Screen name="Profile" component={ProfileTab} />
+      <Tab.Screen name="Workout" component={TrainTab} options={{ title: 'Train', tabBarButtonTestID: 'tab-train' }} />
+      <Tab.Screen name="Templates" component={TemplatesStack} options={{
+        tabBarButton: () => null, tabBarItemStyle: { display: 'none' }, tabBarStyle: { display: 'none' }, popToTopOnBlur: true,
+      }} />
+      <Tab.Screen name="Exercises" component={ExercisesTab} options={{ tabBarButtonTestID: 'tab-exercises' }} />
+      <Tab.Screen name="History" component={HistoryTab} options={{ title: 'Progress', tabBarButtonTestID: 'tab-progress' }} />
+      <Tab.Screen name="Profile" component={ProfileTab} options={({ navigation }) => ({
+        headerShown: true, title: 'Account', headerTintColor: colors.text, headerShadowVisible: false,
+        headerStyle: { backgroundColor: colors.background },
+        headerLeft: () => <BackToTrain onPress={() => navigation.navigate('Workout')} />,
+        tabBarButton: () => null, tabBarItemStyle: { display: 'none' }, tabBarStyle: { display: 'none' },
+      })} />
     </Tab.Navigator>
   );
 }
