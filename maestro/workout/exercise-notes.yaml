@@ -17,18 +17,34 @@ appId: com.sachitgoyal.liftai
     direction: DOWN
     centerElement: true
 - tapOn: Show settings for Bench Press
-- assertVisible:
-    id: machine-notes-0
+- scrollUntilVisible:
+    element:
+      id: machine-notes-0
+    direction: DOWN
+    speed: 20
+    visibilityPercentage: 100
 - tapOn:
     id: machine-notes-0
 - inputText: Seat position 3
-- hideKeyboard
+- scrollUntilVisible:
+    element: Hide settings for Bench Press
+    direction: UP
+    speed: 20
+    centerElement: true
+- waitForAnimationToEnd
 - tapOn: Hide settings for Bench Press
+- assertVisible: Show settings for Bench Press
 - assertNotVisible:
     id: machine-notes-0
 - tapOn: Show settings for Bench Press
+- scrollUntilVisible:
+    element:
+      id: machine-notes-0
+    direction: DOWN
+    speed: 20
 - assertVisible:
     id: machine-notes-0
+    text: Seat position 3
 - runFlow: ../setup/discard-active.yaml
 - tapOn:
     id: tab-exercises

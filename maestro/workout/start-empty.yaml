@@ -9,7 +9,9 @@ tags:
     element:
       id: start-empty-workout
     direction: DOWN
-    centerElement: true
+    speed: 20
+    visibilityPercentage: 100
+- waitForAnimationToEnd
 - tapOn:
     id: start-empty-workout
 - extendedWaitUntil:

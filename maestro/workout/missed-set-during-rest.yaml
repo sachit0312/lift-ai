@@ -30,7 +30,14 @@ appId: com.sachitgoyal.liftai
     centerElement: false
 - tapOn: Collapse Seated Cable Row
 - assertVisible: Expand Seated Cable Row
+- waitForAnimationToEnd
+- scrollUntilVisible:
+    element: Expand Bench Press
+    direction: DOWN
+    speed: 20
+    visibilityPercentage: 100
 - tapOn: Expand Bench Press
+- waitForAnimationToEnd
 - assertVisible: Collapse Bench Press
 - scrollUntilVisible:
     element:
