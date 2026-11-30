@@ -545,7 +545,7 @@ describe('addWorkoutSetsBatch', () => {
     expect(rows[0].programmed_order).toBeNull();
   });
 
-  it('sends 15-column INSERT SQL including programmed_order', async () => {
+  it('sends 18-column INSERT SQL including planned targets and local suggestions', async () => {
     await addWorkoutSetsBatch([
       {
         workout_id: 'w-1',
@@ -565,8 +565,8 @@ describe('addWorkoutSetsBatch', () => {
     );
     expect(insertCall).toBeDefined();
     expect(insertCall![0]).toContain('programmed_order');
-    // 15 placeholders per row
-    expect(insertCall![0]).toContain('(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    // 18 placeholders per row
+    expect(insertCall![0]).toContain('(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   });
 });
 
@@ -780,7 +780,7 @@ describe('planned_exercise_ids — empty array round-trip', () => {
 // ─── Test 14: addWorkoutSet persists exercise_order and programmed_order ────
 
 describe('addWorkoutSet — field persistence', () => {
-  it('includes exercise_order and programmed_order in the INSERT SQL', async () => {
+  it('persists order and suggestions separately from planned targets', async () => {
     await addWorkoutSet({
       workout_id: 'w-1',
       exercise_id: 'ex-1',
@@ -793,6 +793,10 @@ describe('addWorkoutSet — field persistence', () => {
       notes: null,
       exercise_order: 5,
       programmed_order: null,
+      target_weight: 185,
+      suggested_weight: 135,
+      suggested_reps: 5,
+      suggestion_captured: true,
     });
 
     const call = __mockDb.runAsync.mock.calls.find(
@@ -805,8 +809,10 @@ describe('addWorkoutSet — field persistence', () => {
     // exercise_order = 5 should be at the correct binding position
     const bindings = call!.slice(1);
     expect(bindings).toContain(5);
-    // programmed_order = null
-    const lastBinding = bindings[bindings.length - 1];
-    expect(lastBinding).toBeNull();
+    expect(bindings[10]).toBe(185);
+    expect(bindings[14]).toBeNull(); // programmed_order
+    expect(bindings[15]).toBe(135);
+    expect(bindings[16]).toBe(5);
+    expect(bindings[17]).toBe(1);
   });
 });

@@ -72,6 +72,10 @@ export interface WorkoutSet {
   target_weight?: number | null;
   target_reps?: number | null;
   target_rpe?: number | null;
+  /** Device-local history placeholder. Explicit plan targets remain in target_* for sync and coach comparison. */
+  suggested_weight?: number | null;
+  suggested_reps?: number | null;
+  suggestion_captured?: boolean;
   exercise_order?: number;  // 0 = unknown (historical), 1+ = sequence position
   programmed_order?: number | null;  // null = user-added mid-workout or historical
 }

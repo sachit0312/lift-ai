@@ -14,6 +14,7 @@ import {
 import { recomputeSessionBestE1RM } from '../utils/bestE1RM';
 import { calculateE1RM, getPRGatingMargin } from '../utils/oneRepMax';
 import { useWorkoutSetWrites } from './useWorkoutSetWrites';
+import { captureSetSuggestions } from '../utils/setPrediction';
 
 // ─── Types ───
 
@@ -196,6 +197,18 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
     }).finally(() => { changingBlocks.current--; });
     if (!ws || workoutRef.current?.id !== workout.id) return;
 
+    const latestBlock = blocksRef.current.find(b => b.exercise.id === exerciseId);
+    const suggestion = captureSetSuggestions(
+      [...(latestBlock?.sets ?? block.sets), { tag: 'working' as const }],
+      latestBlock?.previousSets ?? block.previousSets ?? [],
+    )[(latestBlock?.sets ?? block.sets).length];
+    await updateWorkoutSet(ws.id, {
+      suggested_weight: suggestion.suggested_weight,
+      suggested_reps: suggestion.suggested_reps,
+      suggestion_captured: true,
+    }).catch(error => Sentry.captureException(error));
+    if (workoutRef.current?.id !== workout.id) return;
+
     // Resolve by exercise id: the insert was awaited above, and auto-reorder may have moved
     // this block in the meantime.
     updateBlockSetsById(exerciseId, (sets) => {
@@ -208,6 +221,9 @@ export function useExerciseBlocks(options: UseExerciseBlocksOptions): UseExercis
         rpe: '',
         tag: 'working',
         is_completed: false,
+        suggested_weight: suggestion.suggested_weight,
+        suggested_reps: suggestion.suggested_reps,
+        suggestion_captured: true,
         exercise_order: sets[0]?.exercise_order ?? ws.exercise_order,
       });
       return sets;

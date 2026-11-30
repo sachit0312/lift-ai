@@ -6,7 +6,7 @@ export interface PreviousSetData {
   reps: number | null;
 }
 
-export interface LocalSet extends Pick<WorkoutSet, 'target_weight' | 'target_reps' | 'target_rpe'> {
+export interface LocalSet extends Pick<WorkoutSet, 'target_weight' | 'target_reps' | 'target_rpe' | 'suggested_weight' | 'suggested_reps' | 'suggestion_captured'> {
   id: string;
   exercise_id: string;
   set_number: number;

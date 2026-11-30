@@ -4,6 +4,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import * as Sentry from '@sentry/react-native';
 import type { LocalSet, ExerciseBlock } from '../types/workout';
 import { getExerciseHistoryData } from '../utils/exerciseHistory';
+import { captureSetSuggestions } from '../utils/setPrediction';
 import { recomputeSessionBestE1RM } from '../utils/bestE1RM';
 import type {
   Template,
@@ -42,6 +43,7 @@ import {
   safeJsonParse,
   finishWorkout,
   addWorkoutSet,
+  updateWorkoutSet,
   getWorkoutSets,
   deleteWorkout,
   getAllExercises,
@@ -234,7 +236,8 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     programmedOrder: number,
   ): Promise<ExerciseBlock> {
     const oneIndexed = programmedOrder + 1;
-    const setsToInsert = setPlans.map((plan, i) => ({
+    const { previousSets, lastTime } = await getExerciseHistoryData(exercise.id);
+    const setsToInsert = captureSetSuggestions(setPlans, previousSets).map((plan, i) => ({
       ...plan,
       workout_id: workoutId,
       exercise_id: exercise.id,
@@ -247,8 +250,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       exercise_order: oneIndexed,
       programmed_order: oneIndexed,
     }));
-    const [{ previousSets, lastTime }, bestE1RMRaw, inserted, userNotes] = await Promise.all([
-      getExerciseHistoryData(exercise.id),
+    const [bestE1RMRaw, inserted, userNotes] = await Promise.all([
       getBestE1RM(exercise.id),
       addWorkoutSetsBatch(setsToInsert),
       getUserExerciseNotes(exercise.id),
@@ -268,6 +270,9 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       target_weight: ws.target_weight,
       target_reps: ws.target_reps,
       target_rpe: ws.target_rpe,
+      suggested_weight: ws.suggested_weight,
+      suggested_reps: ws.suggested_reps,
+      suggestion_captured: ws.suggestion_captured,
       exercise_order: oneIndexed,
     }));
     const stickyNotes = userNotes?.machine_notes ?? '';
@@ -430,6 +435,20 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       const wSets = exerciseMap[exId];
       const exercise = exerciseLookup.get(exId)!;
       const { lastTime, previousSets } = historyResults[i];
+      const captured = captureSetSuggestions(wSets, previousSets);
+      const restoredSets = wSets.map((set, index) => set.suggestion_captured ? set : {
+        ...set,
+        suggested_weight: captured[index].suggested_weight,
+        suggested_reps: captured[index].suggested_reps,
+        suggestion_captured: true,
+      });
+      await Promise.all(restoredSets.filter((set, index) => !wSets[index].suggestion_captured).map(set =>
+        updateWorkoutSet(set.id, {
+          suggested_weight: set.suggested_weight,
+          suggested_reps: set.suggested_reps,
+          suggestion_captured: true,
+        }),
+      ));
       const bestE1RM = e1rmResults[i] ?? undefined;
       originalBestE1RMRef.current.set(exId, bestE1RM);
       currentBestE1RMRef.current.set(exId, bestE1RM);
@@ -438,7 +457,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
 
       blocks.push({
         exercise,
-        sets: wSets.map(s => ({
+        sets: restoredSets.map(s => ({
           id: s.id,
           exercise_id: s.exercise_id,
           set_number: s.set_number,
@@ -451,6 +470,9 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
           target_weight: s.target_weight,
           target_reps: s.target_reps,
           target_rpe: s.target_rpe,
+          suggested_weight: s.suggested_weight,
+          suggested_reps: s.suggested_reps,
+          suggestion_captured: s.suggestion_captured,
           exercise_order: s.exercise_order ?? 0,
         })),
         previousSets,
@@ -727,6 +749,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     const existingOrders = blocksRef.current.flatMap(b => b.sets.map(s => s.exercise_order ?? 0));
     const nextExerciseOrder = existingOrders.length > 0 ? Math.max(...existingOrders) + 1 : 1;
     // programmed_order: null — user-added mid-workout, not part of the original plan.
+    const suggestion = captureSetSuggestions([{ tag: 'working' as const }], previousSets)[0];
     const ws = await addWorkoutSet({
       workout_id: workout.id,
       exercise_id: exercise.id,
@@ -739,6 +762,9 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
       notes: null,
       exercise_order: nextExerciseOrder,
       programmed_order: null,
+      suggested_weight: suggestion.suggested_weight,
+      suggested_reps: suggestion.suggested_reps,
+      suggestion_captured: true,
     });
     if (workoutRef.current?.id !== workout.id) return false;
     const stickyNotes = userNotes?.machine_notes ?? '';
@@ -756,6 +782,9 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
         rpe: '',
         tag: 'working',
         is_completed: false,
+        suggested_weight: suggestion.suggested_weight,
+        suggested_reps: suggestion.suggested_reps,
+        suggestion_captured: true,
         exercise_order: nextExerciseOrder,
       }],
       previousSets,

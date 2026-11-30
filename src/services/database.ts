@@ -63,6 +63,9 @@ interface WorkoutSetRow {
   target_weight: number | null;
   target_reps: number | null;
   target_rpe: number | null;
+  suggested_weight: number | null;
+  suggested_reps: number | null;
+  suggestion_captured: number;
   exercise_order: number;
   programmed_order: number | null;
 }
@@ -201,6 +204,7 @@ function mapWorkoutSetRow(r: WorkoutSetRow): WorkoutSet {
     ...r,
     tag: r.tag as SetTag,
     is_completed: !!r.is_completed,
+    suggestion_captured: !!r.suggestion_captured,
     exercise_order: r.exercise_order ?? 0,
     programmed_order: r.programmed_order ?? null,
   };
@@ -768,6 +772,10 @@ async function initSchema(database: SQLite.SQLiteDatabase) {
   await database.runAsync('ALTER TABLE workout_sets ADD COLUMN target_weight REAL').catch(() => {});
   await database.runAsync('ALTER TABLE workout_sets ADD COLUMN target_reps INTEGER').catch(() => {});
   await database.runAsync('ALTER TABLE workout_sets ADD COLUMN target_rpe REAL').catch(() => {});
+  // Local-only placeholders: never use target_* for historical suggestions.
+  await database.runAsync('ALTER TABLE workout_sets ADD COLUMN suggested_weight REAL').catch(() => {});
+  await database.runAsync('ALTER TABLE workout_sets ADD COLUMN suggested_reps INTEGER').catch(() => {});
+  await database.runAsync('ALTER TABLE workout_sets ADD COLUMN suggestion_captured INTEGER NOT NULL DEFAULT 0').catch(() => {});
 
   // Migration: exercise_order for workout history sequence tracking
   await database.runAsync('ALTER TABLE workout_sets ADD COLUMN exercise_order INTEGER NOT NULL DEFAULT 0').catch(() => {});
@@ -1277,10 +1285,10 @@ export function addWorkoutSet(set: Omit<WorkoutSet, 'id'>): Promise<WorkoutSet> 
   return withDb('addWorkoutSet', async (database) => {
     const id = uuid();
     await database.runAsync(
-      'INSERT INTO workout_sets (id, workout_id, exercise_id, set_number, reps, weight, tag, rpe, is_completed, notes, target_weight, target_reps, target_rpe, exercise_order, programmed_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO workout_sets (id, workout_id, exercise_id, set_number, reps, weight, tag, rpe, is_completed, notes, target_weight, target_reps, target_rpe, exercise_order, programmed_order, suggested_weight, suggested_reps, suggestion_captured) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       id, set.workout_id, set.exercise_id, set.set_number, set.reps, set.weight, set.tag, set.rpe, set.is_completed ? 1 : 0, set.notes,
       set.target_weight ?? null, set.target_reps ?? null, set.target_rpe ?? null, set.exercise_order ?? 0,
-      set.programmed_order ?? null,
+      set.programmed_order ?? null, set.suggested_weight ?? null, set.suggested_reps ?? null, set.suggestion_captured ? 1 : 0,
     );
     return { id, ...set };
   });
@@ -1304,7 +1312,7 @@ export function addWorkoutSetsBatch(sets: Omit<WorkoutSet, 'id'>[]): Promise<Wor
   if (sets.length === 0) return Promise.resolve([]);
   return withDb('addWorkoutSetsBatch', async (database) => {
     const ids = sets.map(() => uuid());
-    const placeholderGroup = '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+    const placeholderGroup = '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
     const placeholders = sets.map(() => placeholderGroup).join(', ');
     const values: (string | number | null)[] = [];
     for (let i = 0; i < sets.length; i++) {
@@ -1315,11 +1323,11 @@ export function addWorkoutSetsBatch(sets: Omit<WorkoutSet, 'id'>[]): Promise<Wor
         set.is_completed ? 1 : 0, set.notes,
         set.target_weight ?? null, set.target_reps ?? null, set.target_rpe ?? null,
         set.exercise_order ?? 0,
-        set.programmed_order ?? null,
+        set.programmed_order ?? null, set.suggested_weight ?? null, set.suggested_reps ?? null, set.suggestion_captured ? 1 : 0,
       );
     }
     await database.runAsync(
-      `INSERT INTO workout_sets (id, workout_id, exercise_id, set_number, reps, weight, tag, rpe, is_completed, notes, target_weight, target_reps, target_rpe, exercise_order, programmed_order) VALUES ${placeholders}`,
+      `INSERT INTO workout_sets (id, workout_id, exercise_id, set_number, reps, weight, tag, rpe, is_completed, notes, target_weight, target_reps, target_rpe, exercise_order, programmed_order, suggested_weight, suggested_reps, suggestion_captured) VALUES ${placeholders}`,
       ...values,
     );
     return sets.map((set, i) => ({ id: ids[i], ...set }));
@@ -1341,6 +1349,9 @@ export function updateWorkoutSet(id: string, updates: Partial<WorkoutSet>): Prom
     if (updates.target_weight !== undefined) { parts.push('target_weight = ?'); values.push(updates.target_weight ?? null); }
     if (updates.target_reps !== undefined) { parts.push('target_reps = ?'); values.push(updates.target_reps ?? null); }
     if (updates.target_rpe !== undefined) { parts.push('target_rpe = ?'); values.push(updates.target_rpe ?? null); }
+    if (updates.suggested_weight !== undefined) { parts.push('suggested_weight = ?'); values.push(updates.suggested_weight); }
+    if (updates.suggested_reps !== undefined) { parts.push('suggested_reps = ?'); values.push(updates.suggested_reps); }
+    if (updates.suggestion_captured !== undefined) { parts.push('suggestion_captured = ?'); values.push(updates.suggestion_captured ? 1 : 0); }
     if (updates.exercise_order !== undefined) { parts.push('exercise_order = ?'); values.push(updates.exercise_order); }
     if (parts.length === 0) return;
     values.push(id);
@@ -1581,6 +1592,9 @@ export function getExerciseHistory(
         target_weight: r.s_target_weight ?? null,
         target_reps: r.s_target_reps ?? null,
         target_rpe: r.s_target_rpe ?? null,
+        suggested_weight: null,
+        suggested_reps: null,
+        suggestion_captured: 0,
         exercise_order: r.s_exercise_order ?? 0,
         programmed_order: r.s_programmed_order ?? null,
       }));

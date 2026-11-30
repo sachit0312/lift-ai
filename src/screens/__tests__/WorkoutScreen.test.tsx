@@ -1372,7 +1372,7 @@ describe('WorkoutScreen', () => {
       }));
     });
 
-    it('recalculates exact-tag history after adding, retagging, and deleting sets', async () => {
+    it('captures each matching tag occurrence once and keeps suggestions stable through retagging and deletion', async () => {
       databaseMocks.getExerciseHistory.mockResolvedValue([{
         sets: [
           { tag: 'warmup', weight: 45, reps: 8, is_completed: true },
@@ -1392,18 +1392,62 @@ describe('WorkoutScreen', () => {
       expect(getExerciseHistory).toHaveBeenCalledTimes(1);
 
       await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('45');
-      expect(result.getByTestId('weight-0-1').props.placeholder).toBe('135');
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
+      expect(result.getByTestId('weight-0-1').props.placeholder).toBe('125');
       await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('');
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
       await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
-      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('95');
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
       await act(async () => { fireEvent.press(result.getByTestId('set-tag-0-0')); });
       expect(result.getByTestId('weight-0-1').props.placeholder).toBe('125');
 
       await act(async () => { fireEvent(result.getByTestId('set-tag-0-0'), 'longPress'); });
-      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('125');
       expect(result.queryByTestId('weight-0-1')).toBeNull();
+    });
+
+    it('keeps placeholders muted and typed values intact when RPE 10 changes the tag', async () => {
+      databaseMocks.getExerciseHistory.mockResolvedValue([{
+        sets: [{ tag: 'working', weight: 135, reps: 5, is_completed: true }],
+      }]);
+      const result = render(<WorkoutScreen />);
+      await startWorkoutWithExercise(result);
+
+      expect(result.getByTestId('weight-0-0').props.value).toBe('');
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
+      expect(result.getByTestId('weight-0-0').props.placeholderTextColor).toBe(colors.textMuted);
+      fireEvent.changeText(result.getByTestId('reps-0-0'), '7');
+      fireEvent.press(result.getByTestId('rpe-0-0'));
+      fireEvent.press(result.getByTestId('rpe-choice-10'));
+
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
+      expect(result.getByTestId('weight-0-0').props.value).toBe('');
+      expect(result.getByTestId('reps-0-0').props.value).toBe('7');
+    });
+
+    it('restores the saved suggestion after a tag change instead of using newer history', async () => {
+      databaseMocks.getActiveWorkout.mockResolvedValue({
+        id: 'w1', started_at: new Date().toISOString(), finished_at: null, template_id: null,
+      });
+      databaseMocks.getBulkExercises.mockResolvedValue([{
+        id: 'ex1', name: 'Bench Press', type: 'weighted', muscle_groups: ['Chest'], training_goal: 'hypertrophy', description: '',
+      }]);
+      databaseMocks.getWorkoutSets.mockResolvedValue([{
+        id: 'saved-set', workout_id: 'w1', exercise_id: 'ex1', set_number: 1,
+        tag: 'failure', weight: null, reps: null, rpe: 10, is_completed: false,
+        target_weight: null, target_reps: null, target_rpe: null,
+        suggested_weight: 135, suggested_reps: 5, suggestion_captured: true,
+        exercise_order: 1,
+      }]);
+      databaseMocks.getExerciseHistory.mockResolvedValue([{
+        sets: [{ tag: 'failure', weight: 225, reps: 3, is_completed: true }],
+      }]);
+
+      const result = render(<WorkoutScreen />);
+      await waitFor(() => expect(result.getByTestId('weight-0-0')).toBeTruthy());
+      expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
+      expect(result.getByTestId('reps-0-0').props.placeholder).toBe('5');
+      expect(updateWorkoutSet).not.toHaveBeenCalledWith('saved-set', expect.objectContaining({ suggested_weight: 225 }));
     });
   });
 
