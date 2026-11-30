@@ -116,7 +116,8 @@ describe('liveActivity rest deadline & progress denominator', () => {
     const { startWorkoutActivity, updateWorkoutActivityForRest } =
       require('../../services/liveActivity');
 
-    await startWorkoutActivity('Bench', 'Set 1/3');
+    const startedAt = '2026-11-01T09:30:00.000Z';
+    await startWorkoutActivity('Bench', 'Set 1/3', startedAt);
     jest.advanceTimersByTime(THROTTLE_MS);
 
     const deadline = Date.now() + 120_000;
@@ -129,6 +130,7 @@ describe('liveActivity rest deadline & progress denominator', () => {
       // staleDate === the rest deadline: the only mechanism that can make the widget drop
       // the countdown when it expires while the phone is locked and JS is suspended.
       staleDate: deadline,
+      workoutStartDateInMilliseconds: Date.parse(startedAt),
     });
   });
 
@@ -139,7 +141,8 @@ describe('liveActivity rest deadline & progress denominator', () => {
         startWorkoutActivity, updateWorkoutActivityForRest, updateWorkoutActivityForSet,
       } = require('../../services/liveActivity');
 
-      await startWorkoutActivity('Bench', 'Set 1/3');
+      const startedAt = '2026-11-01T09:30:00.000Z';
+      await startWorkoutActivity('Bench', 'Set 1/3', startedAt);
       jest.advanceTimersByTime(THROTTLE_MS);
 
       const deadline = Date.now() + 120_000;
@@ -156,6 +159,7 @@ describe('liveActivity rest deadline & progress denominator', () => {
         subtitle: 'Set 3/3|120',
         progressBar: { date: deadline },
         staleDate: deadline,
+        workoutStartDateInMilliseconds: Date.parse(startedAt),
       });
     });
 
@@ -227,7 +231,8 @@ describe('liveActivity rest deadline & progress denominator', () => {
         stopRestTimerActivity, updateWorkoutActivityForSet,
       } = require('../../services/liveActivity');
 
-      await startWorkoutActivity('Bench', 'Set 1/3');
+      const startedAt = '2026-11-01T09:30:00.000Z';
+      await startWorkoutActivity('Bench', 'Set 1/3', startedAt);
       jest.advanceTimersByTime(THROTTLE_MS);
 
       await updateWorkoutActivityForRest('Bench', Date.now() + 120_000, 2, 3, 120);
@@ -242,6 +247,7 @@ describe('liveActivity rest deadline & progress denominator', () => {
       expect(LiveActivity.updateActivity).toHaveBeenLastCalledWith('activity-id', {
         title: 'Bench',
         subtitle: 'Set 3/3',
+        workoutStartDateInMilliseconds: Date.parse(startedAt),
       });
     });
   });

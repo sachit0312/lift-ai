@@ -29,6 +29,25 @@ func liveActivityDisplaySubtitle(_ subtitle: String?) -> String? {
   return subtitle.components(separatedBy: "|").first ?? subtitle
 }
 
+/// The system animates this timer from the original workout start without JS updates.
+private struct WorkoutElapsedView: View {
+  let startTimeMs: Double?
+  let color: String?
+
+  var body: some View {
+    if let startTimeMs, startTimeMs.isFinite, startTimeMs > 0 {
+      HStack(spacing: 4) {
+        Text("Workout")
+        Text(Date(timeIntervalSince1970: startTimeMs / 1000), style: .timer)
+          .monospacedDigit()
+      }
+      .font(.caption)
+      .modifier(ConditionalForegroundViewModifier(color: color))
+      .accessibilityElement(children: .combine)
+    }
+  }
+}
+
 // MARK: - Parsed State from ContentState
 
 /// Parses set data from ContentState subtitle format: "Set X/Y" or "Set X/Y|D"
@@ -194,16 +213,24 @@ struct UnifiedWorkoutView: View {
         }
       }
 
-      // Rest timer section (only when resting)
-      if resting {
-        // Countdown timer
-        Text(timerInterval: Date.toTimerInterval(miliseconds: restEndTime))
-          .id(restEndTime)  // Force recreation on timer adjustment
-          .font(.system(size: 28, weight: .bold, design: .rounded))
-          .modifier(ConditionalForegroundViewModifier(color: attributes.titleColor))
-          .multilineTextAlignment(.center)
-          .invalidatableContent()
+      // Elapsed workout time stays visible during sets and alongside the rest countdown.
+      HStack(alignment: .firstTextBaseline) {
+        WorkoutElapsedView(
+          startTimeMs: contentState.workoutStartDateInMilliseconds,
+          color: attributes.subtitleColor
+        )
+        Spacer(minLength: 8)
+        if resting {
+          Text(timerInterval: Date.toTimerInterval(miliseconds: restEndTime))
+            .id(restEndTime)  // Force recreation on timer adjustment
+            .font(.system(size: 28, weight: .bold, design: .rounded))
+            .modifier(ConditionalForegroundViewModifier(color: attributes.titleColor))
+            .invalidatableContent()
+        }
+      }
 
+      // Rest controls and progress (only when resting)
+      if resting {
         // Progress bar. The label closures must be supplied explicitly — the
         // DefaultDateProgressLabel overload renders its OWN timer text above the bar, which
         // put a second countdown on the lock screen directly under the 28pt one above.
@@ -251,6 +278,10 @@ struct FallbackLiveActivityView: View {
               .font(.title3)
               .modifier(ConditionalForegroundViewModifier(color: attributes.subtitleColor))
           }
+          WorkoutElapsedView(
+            startTimeMs: contentState.workoutStartDateInMilliseconds,
+            color: attributes.subtitleColor
+          )
         }.layoutPriority(1)
       }
 

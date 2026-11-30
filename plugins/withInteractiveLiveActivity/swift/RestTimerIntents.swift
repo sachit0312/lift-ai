@@ -62,6 +62,7 @@ private actor RestTimerIntentCoordinator {
     let state = LiveActivityAttributes.ContentState(
       title: snapshot.exerciseName,
       subtitle: subtitle,
+      workoutStartDateInMilliseconds: activity.content.state.workoutStartDateInMilliseconds,
       timerEndDateInMilliseconds: snapshot.isActive ? snapshot.endTimeMs : nil,
       progress: nil,
       imageName: nil,

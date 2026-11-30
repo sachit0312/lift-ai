@@ -21,6 +21,14 @@ let currentExerciseName: string = '';
 let currentSetNumber: number = 1;
 let currentTotalSets: number = 1;
 let currentRestSessionId: string = '';
+/** Original SQLite workout.started_at, retained across every set/rest state update. */
+let currentWorkoutStartTime: number = 0;
+type WorkoutLiveActivityState = LiveActivityState & { workoutStartDateInMilliseconds?: number };
+
+function withWorkoutStart(state: LiveActivityState): WorkoutLiveActivityState {
+  return { ...state, workoutStartDateInMilliseconds: currentWorkoutStartTime || undefined };
+}
+
 /** Denominator for the lock-screen rest progress bar. Set once per rest by
  *  updateWorkoutActivityForRest and grown by +15s adjustments (never shrunk, so it matches
  *  the in-app RestTimerBar). Owned entirely in memory — it used to be mirrored to the App
@@ -90,8 +98,15 @@ export async function requestNotificationPermissions(): Promise<void> {
  * Start a persistent Live Activity for the entire workout.
  * The activity stays active and switches between set entry and rest timer views.
  */
-export async function startWorkoutActivity(exerciseName: string, subtitle: string): Promise<void> {
+export async function startWorkoutActivity(exerciseName: string, subtitle: string, startedAt?: string): Promise<void> {
   if (Platform.OS !== 'ios') return;
+
+  const parsedStart = startedAt ? Date.parse(startedAt) : NaN;
+  if (Number.isFinite(parsedStart) && parsedStart > 0) {
+    currentWorkoutStartTime = parsedStart;
+  } else if (!currentWorkoutStartTime) {
+    currentWorkoutStartTime = Date.now();
+  }
 
   // Adopt an activity left behind by a previous app process (force-quit / crash) so we update
   // it rather than stacking a second widget beside it. If it is already gone, updateActivity
@@ -126,9 +141,9 @@ export async function startWorkoutActivity(exerciseName: string, subtitle: strin
         );
         return;
       }
-      LiveActivity.updateActivity(currentActivityId, { title: exerciseName, subtitle });
+      LiveActivity.updateActivity(currentActivityId, withWorkoutStart({ title: exerciseName, subtitle }));
       currentExerciseName = exerciseName;
-      lastContentStateJSON = JSON.stringify({ title: exerciseName, subtitle });
+      lastContentStateJSON = JSON.stringify(withWorkoutStart({ title: exerciseName, subtitle }));
       lastUpdateTimestamp = Date.now();
       return;
     } catch (e: unknown) {
@@ -156,10 +171,7 @@ export async function startWorkoutActivity(exerciseName: string, subtitle: strin
     await cancelTimerEndNotification();
 
     const activityId = LiveActivity.startActivity(
-      {
-        title: exerciseName,
-        subtitle,
-      },
+      withWorkoutStart({ title: exerciseName, subtitle }),
       {
         deepLinkUrl: '/workout',
         backgroundColor: colors.surface,
@@ -333,6 +345,7 @@ export async function stopWorkoutActivity(): Promise<void> {
     currentTotalSets = 1;
     currentMaxRestSeconds = 0;
     currentRestSessionId = '';
+    currentWorkoutStartTime = 0;
     clearCurrentRestTimerSnapshot();
     // Reset dedup/throttle state
     lastContentStateJSON = '';
@@ -378,6 +391,7 @@ export async function adjustRestTimerActivity(deltaSeconds: number): Promise<voi
       title: currentExerciseName,
       subtitle: `Set ${currentSetNumber}/${currentTotalSets}|${currentMaxRestSeconds}`,
       progressBar: { date: newEndTime },
+      staleDate: newEndTime,
     });
     persistCurrentRestTimerSnapshot();
 
@@ -514,7 +528,8 @@ function readPersistedActivityId(): string | null {
 function safeUpdateActivity(contentState: LiveActivityState): void {
   if (!currentActivityId) return;
 
-  const json = JSON.stringify(contentState);
+  const stateWithStart = withWorkoutStart(contentState);
+  const json = JSON.stringify(stateWithStart);
 
   // Dedup: skip if identical to last-sent state
   if (json === lastContentStateJSON) return;
@@ -524,7 +539,7 @@ function safeUpdateActivity(contentState: LiveActivityState): void {
 
   if (elapsed >= MIN_UPDATE_INTERVAL_MS) {
     // Enough time has passed — send immediately
-    doUpdate(contentState, json);
+    doUpdate(stateWithStart, json);
   } else {
     // Throttle: coalesce into a pending update (trailing edge)
     if (pendingUpdate) {
@@ -533,9 +548,9 @@ function safeUpdateActivity(contentState: LiveActivityState): void {
     const delay = MIN_UPDATE_INTERVAL_MS - elapsed;
     const timeoutId = setTimeout(() => {
       pendingUpdate = null;
-      doUpdate(contentState, json);
+      doUpdate(stateWithStart, json);
     }, delay);
-    pendingUpdate = { contentState, timeoutId };
+    pendingUpdate = { contentState: stateWithStart, timeoutId };
   }
 }
 

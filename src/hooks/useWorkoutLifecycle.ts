@@ -92,7 +92,7 @@ export interface UseWorkoutLifecycleOptions {
   flushPendingSetWrites: () => void | Promise<void>;
   changingBlocks?: React.RefObject<number>;
   clearPendingSetWrites: () => void;
-  startWorkoutActivity: (exerciseName: string, subtitle: string) => void | Promise<void>;
+  startWorkoutActivity: (exerciseName: string, subtitle: string, startedAt: string) => void | Promise<void>;
 }
 
 export interface UseWorkoutLifecycleReturn {
@@ -293,7 +293,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
 
     const firstBlock = blocks[0];
     if (firstBlock) {
-      startWorkoutActivityProp(firstBlock.exercise.name, `Set 1/${firstBlock.sets.length}`);
+      startWorkoutActivityProp(firstBlock.exercise.name, `Set 1/${firstBlock.sets.length}`, workout.started_at);
       syncWidgetState(blocks, false, 0);
     }
   }
@@ -543,7 +543,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     if (activityBlock) {
       const setIdx = activityBlock.sets.findIndex(s => !s.is_completed);
       const setNum = setIdx >= 0 ? activityBlock.sets[setIdx].set_number : activityBlock.sets.length;
-      await startWorkoutActivityProp(activityBlock.exercise.name, `Set ${setNum}/${activityBlock.sets.length}`);
+      await startWorkoutActivityProp(activityBlock.exercise.name, `Set ${setNum}/${activityBlock.sets.length}`, workout.started_at);
     }
     if (restoredRest && restoredRest.endTime > Date.now()) {
       restoreRestSessionId(restoredRest.sessionId);
@@ -800,7 +800,7 @@ export function useWorkoutLifecycle(options: UseWorkoutLifecycleOptions): UseWor
     setExerciseBlocks((prev) => [...prev, newBlock]);
     setShowAddExercise(false);
     if (wasEmpty) {
-      startWorkoutActivityProp(newBlock.exercise.name, `Set 1/${newBlock.sets.length}`);
+      startWorkoutActivityProp(newBlock.exercise.name, `Set 1/${newBlock.sets.length}`, workout.started_at);
     }
     syncWidgetState([...blocksRef.current, newBlock]);
     return true;

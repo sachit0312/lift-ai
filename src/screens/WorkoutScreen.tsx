@@ -144,8 +144,8 @@ export default function WorkoutScreen({
     clearPendingNotes,
     flushPendingSetWrites,
     clearPendingSetWrites,
-    startWorkoutActivity: (name, subtitle) => {
-      return startWorkoutActivity(name, subtitle).catch(e => { Sentry.captureException(e); });
+    startWorkoutActivity: (name, subtitle, startedAt) => {
+      return startWorkoutActivity(name, subtitle, startedAt).catch(e => { Sentry.captureException(e); });
     },
   });
 

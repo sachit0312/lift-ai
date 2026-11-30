@@ -82,6 +82,36 @@ describe('liveActivity service', () => {
       expect(LiveActivity.updateActivity).toHaveBeenCalledTimes(1);
       expect(LiveActivity.stopActivity).not.toHaveBeenCalled();
     });
+
+    it('keeps the SQLite workout start through a rest update and focus refresh', async () => {
+      const startedAt = '2026-11-01T09:30:00.000Z';
+      const startedAtMs = Date.parse(startedAt);
+      await startWorkoutActivity('Bench Press', 'Set 1/4', startedAt);
+      expect(LiveActivity.startActivity).toHaveBeenCalledWith(
+        expect.objectContaining({ workoutStartDateInMilliseconds: startedAtMs }),
+        expect.any(Object),
+      );
+
+      const deadline = Date.now() + 90_000;
+      await updateWorkoutActivityForRest('Bench Press', deadline, 1, 4, 90);
+      expect(LiveActivity.updateActivity).toHaveBeenLastCalledWith(
+        'mock-activity-id',
+        expect.objectContaining({
+          workoutStartDateInMilliseconds: startedAtMs,
+          progressBar: { date: deadline },
+        }),
+      );
+
+      await startWorkoutActivity('Bench Press', 'Set 2/4', startedAt);
+      expect(LiveActivity.startActivity).toHaveBeenCalledTimes(1);
+      expect(LiveActivity.updateActivity).toHaveBeenLastCalledWith(
+        'mock-activity-id',
+        expect.objectContaining({
+          workoutStartDateInMilliseconds: startedAtMs,
+          progressBar: { date: deadline },
+        }),
+      );
+    });
   });
 
   describe('updateWorkoutActivityForSet', () => {

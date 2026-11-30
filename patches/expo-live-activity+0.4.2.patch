@@ -2,12 +2,14 @@ diff --git a/node_modules/expo-live-activity/build/index.d.ts b/node_modules/exp
 index 1253114..7458e2b 100644
 --- a/node_modules/expo-live-activity/build/index.d.ts
 +++ b/node_modules/expo-live-activity/build/index.d.ts
-@@ -14,6 +14,8 @@ export type LiveActivityState = {
+@@ -14,6 +14,10 @@ export type LiveActivityState = {
      progressBar?: ProgressBarType;
      imageName?: string;
      dynamicIslandImageName?: string;
 +    /** Epoch ms at which iOS marks the activity stale. Patched in by lift-ai. */
 +    staleDate?: number;
++    /** Original workout start, in epoch ms, for the lock-screen elapsed timer. */
++    workoutStartDateInMilliseconds?: number;
  };
  export type NativeLiveActivityState = {
      title: string;
@@ -15,7 +17,7 @@ diff --git a/node_modules/expo-live-activity/ios/ExpoLiveActivityModule.swift b/
 index 6fdf9f5..9f7966b 100644
 --- a/node_modules/expo-live-activity/ios/ExpoLiveActivityModule.swift
 +++ b/node_modules/expo-live-activity/ios/ExpoLiveActivityModule.swift
-@@ -25,6 +25,12 @@ public class ExpoLiveActivityModule: Module {
+@@ -25,6 +25,16 @@ public class ExpoLiveActivityModule: Module {
  
      @Field
      var dynamicIslandImageName: String?
@@ -25,10 +27,14 @@ index 6fdf9f5..9f7966b 100644
 +    /// way to make the widget re-render at a future time while the app is suspended.
 +    @Field
 +    var staleDate: Double?
++
++    /// Original workout start, in epoch milliseconds, shared with the widget.
++    @Field
++    var workoutStartDateInMilliseconds: Double?
    }
  
    struct LiveActivityConfig: Record {
-@@ -193,6 +199,12 @@ public class ExpoLiveActivityModule: Module {
+@@ -193,6 +203,12 @@ public class ExpoLiveActivityModule: Module {
        ?? false
    }
  
@@ -41,7 +47,15 @@ index 6fdf9f5..9f7966b 100644
    public func definition() -> ModuleDefinition {
      Name("ExpoLiveActivity")
  
-@@ -254,14 +266,14 @@ public class ExpoLiveActivityModule: Module {
+@@ -248,6 +264,7 @@ public class ExpoLiveActivityModule: Module {
+         let initialState = LiveActivityAttributes.ContentState(
+           title: state.title,
+           subtitle: state.subtitle,
++          workoutStartDateInMilliseconds: state.workoutStartDateInMilliseconds,
+           timerEndDateInMilliseconds: state.progressBar?.date,
+           progress: state.progressBar?.progress
+         )
+@@ -254,14 +271,14 @@ public class ExpoLiveActivityModule: Module {
  
          let activity = try Activity.request(
            attributes: attributes,
@@ -58,7 +72,13 @@ index 6fdf9f5..9f7966b 100644
          }
  
          return activity.id
-@@ -289,7 +301,7 @@ public class ExpoLiveActivityModule: Module {
+@@ -284,12 +301,13 @@ public class ExpoLiveActivityModule: Module {
+         var newState = LiveActivityAttributes.ContentState(
+           title: state.title,
+           subtitle: state.subtitle,
++          workoutStartDateInMilliseconds: state.workoutStartDateInMilliseconds,
+           timerEndDateInMilliseconds: state.progressBar?.date,
+           progress: state.progressBar?.progress
          )
          try await updateImages(state: state, newState: &newState)
          await activity.end(
@@ -67,7 +87,12 @@ index 6fdf9f5..9f7966b 100644
            dismissalPolicy: .immediate
          )
        }
-@@ -315,7 +327,7 @@ public class ExpoLiveActivityModule: Module {
+@@ -311,11 +329,12 @@ public class ExpoLiveActivityModule: Module {
+         var newState = LiveActivityAttributes.ContentState(
+           title: state.title,
+           subtitle: state.subtitle,
++          workoutStartDateInMilliseconds: state.workoutStartDateInMilliseconds,
+           timerEndDateInMilliseconds: state.progressBar?.date,
            progress: state.progressBar?.progress
          )
          try await updateImages(state: state, newState: &newState)
@@ -80,12 +105,14 @@ diff --git a/node_modules/expo-live-activity/src/index.ts b/node_modules/expo-li
 index 675bc9e..67459c3 100644
 --- a/node_modules/expo-live-activity/src/index.ts
 +++ b/node_modules/expo-live-activity/src/index.ts
-@@ -23,6 +23,8 @@ export type LiveActivityState = {
+@@ -23,6 +23,10 @@ export type LiveActivityState = {
    progressBar?: ProgressBarType
    imageName?: string
    dynamicIslandImageName?: string
 +  /** Epoch ms at which iOS marks the activity stale. Patched in by lift-ai. */
 +  staleDate?: number
++  /** Original workout start, in epoch ms, for the lock-screen elapsed timer. */
++  workoutStartDateInMilliseconds?: number
  }
  
  export type NativeLiveActivityState = {

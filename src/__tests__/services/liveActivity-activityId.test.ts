@@ -51,11 +51,16 @@ describe('liveActivity: activity id persistence', () => {
     sud.setItem(ACTIVITY_ID_KEY, 'persisted-activity-from-previous-process');
 
     // Fresh module: currentActivityId is null in memory, but the persisted id should be read.
-    await liveActivity.startWorkoutActivity('Bench Press', 'Set 1/4');
+    const startedAt = '2026-11-01T09:30:00.000Z';
+    await liveActivity.startWorkoutActivity('Bench Press', 'Set 1/4', startedAt);
 
     expect(LiveActivitySdk.updateActivity).toHaveBeenCalledWith(
       'persisted-activity-from-previous-process',
-      expect.objectContaining({ title: 'Bench Press', subtitle: 'Set 1/4' }),
+      expect.objectContaining({
+        title: 'Bench Press',
+        subtitle: 'Set 1/4',
+        workoutStartDateInMilliseconds: Date.parse(startedAt),
+      }),
     );
     expect(LiveActivitySdk.startActivity).not.toHaveBeenCalled();
     // No second widget: the persisted id key still points at the adopted activity.

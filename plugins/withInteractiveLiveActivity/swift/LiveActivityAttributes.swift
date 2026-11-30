@@ -5,6 +5,7 @@ struct LiveActivityAttributes: ActivityAttributes {
   struct ContentState: Codable, Hashable {
     var title: String
     var subtitle: String?
+    var workoutStartDateInMilliseconds: Double?
     var timerEndDateInMilliseconds: Double?
     var progress: Double?
     var imageName: String?
