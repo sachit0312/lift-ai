@@ -49,10 +49,17 @@ it('preserves legacy membership once, then seeds, resumes, finishes and resets a
   expect(await db.getActiveWorkout()).toBeNull();
   await db.publishWorkoutStart(workout.id, { bench: { seconds: 90, enabled: true } });
   mockDatabase.prepare('INSERT INTO workout_sets (id,workout_id,exercise_id,set_number,exercise_order) VALUES (?,?,?,1,1)').run('initial-bench', workout.id, 'bench');
-  const appended = await db.appendSetToBlock(workout.id, 'bench');
-  expect(appended?.set_number).toBe(2);
+  const previous = [{ weight: 95, reps: 10 }, { weight: 135, reps: 8 }, { weight: 145, reps: 6 }];
+  const appended = await Promise.all([
+    db.appendSetToBlock(workout.id, 'bench', previous),
+    db.appendSetToBlock(workout.id, 'bench', previous),
+  ]);
+  expect(appended).toMatchObject([
+    { set_number: 2, suggested_weight: 135, suggested_reps: 8, suggestion_captured: true },
+    { set_number: 3, suggested_weight: 145, suggested_reps: 6, suggestion_captured: true },
+  ]);
   await db.stampExerciseOrder(workout.id, [{ id: 'initial-bench', order: 2 }]);
-  expect((await db.getWorkoutSets(workout.id)).map(set => set.exercise_order)).toEqual([2, 2]);
+  expect((await db.getWorkoutSets(workout.id)).map(set => set.exercise_order)).toEqual([2, 2, 2]);
   await db.updateWorkoutSet('initial-bench', { tag: 'failure', rpe: 10, rpe_previous_tag: 'drop' });
   expect((await db.getWorkoutSets(workout.id))[0]).toMatchObject({ tag: 'failure', rpe_previous_tag: 'drop' });
   await db.saveExerciseRestDefault('bench', 120);

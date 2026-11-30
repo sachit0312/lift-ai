@@ -1373,6 +1373,10 @@ describe('WorkoutScreen', () => {
     });
 
     it('captures each matching tag occurrence once and keeps suggestions stable through retagging and deletion', async () => {
+      databaseMocks.appendSetToBlock.mockResolvedValueOnce({
+        id: 'extra-set', set_number: 2, exercise_order: 1,
+        suggested_weight: 125, suggested_reps: 6, suggestion_captured: true,
+      });
       databaseMocks.getExerciseHistory.mockResolvedValue([{
         sets: [
           { tag: 'warmup', weight: 45, reps: 8, is_completed: true },
@@ -1388,6 +1392,10 @@ describe('WorkoutScreen', () => {
       expect(result.getByTestId('weight-0-0').props.placeholder).toBe('135');
 
       await act(async () => { fireEvent.press(result.getByText('Add Set')); });
+      expect(databaseMocks.appendSetToBlock).toHaveBeenCalledWith(expect.any(String), expect.any(String), [
+        { tag: 'working', weight: 135, reps: 5 },
+        { tag: 'working', weight: 125, reps: 6 },
+      ]);
       expect(result.getByTestId('weight-0-1').props.placeholder).toBe('125');
       expect(getExerciseHistory).toHaveBeenCalledTimes(1);
 

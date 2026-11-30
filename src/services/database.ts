@@ -1294,16 +1294,26 @@ export function addWorkoutSet(set: Omit<WorkoutSet, 'id'>): Promise<WorkoutSet> 
   });
 }
 
-export function appendSetToBlock(workoutId: string, exerciseId: string): Promise<WorkoutSet | null> {
+export function appendSetToBlock(
+  workoutId: string,
+  exerciseId: string,
+  previousWorkingSets: ReadonlyArray<Pick<WorkoutSet, 'weight' | 'reps'>> = [],
+): Promise<WorkoutSet | null> {
   return withDb('appendSetToBlock', database => runInTransaction(database, async () => {
+    const count = await database.getFirstAsync<{ total: number }>(
+      "SELECT COUNT(*) AS total FROM workout_sets WHERE workout_id=? AND exercise_id=? AND tag='working'",
+      workoutId, exerciseId,
+    );
+    const suggestion = previousWorkingSets[count?.total ?? 0];
     const row = await database.getFirstAsync<WorkoutSetRow>(
-      `INSERT INTO workout_sets (id,workout_id,exercise_id,set_number,exercise_order,programmed_order,tag)
+      `INSERT INTO workout_sets (id,workout_id,exercise_id,set_number,exercise_order,programmed_order,tag,
+                                suggested_weight,suggested_reps,suggestion_captured)
        SELECT ?, ws.workout_id, ws.exercise_id, MAX(ws.set_number) + 1, ws.exercise_order,
-              MAX(ws.programmed_order), 'working'
+              MAX(ws.programmed_order), 'working', ?, ?, 1
        FROM workout_sets ws JOIN workouts w ON w.id=ws.workout_id
        WHERE ws.workout_id=? AND ws.exercise_id=? AND w.finished_at IS NULL
        GROUP BY ws.workout_id, ws.exercise_id
-       RETURNING *`, uuid(), workoutId, exerciseId);
+       RETURNING *`, uuid(), suggestion?.weight ?? null, suggestion?.reps ?? null, workoutId, exerciseId);
     return row ? mapWorkoutSetRow(row) : null;
   }));
 }
