@@ -6,10 +6,13 @@ appId: com.sachitgoyal.liftai
     element:
       id: open-routines
     direction: DOWN
+    centerElement: true
+- waitForAnimationToEnd
 - tapOn:
     id: open-routines
 - extendedWaitUntil:
-    visible: Upper body.*
+    visible:
+      id: create-template-fab
     timeout: 10000
 - tapOn: Upper body.*
 - extendedWaitUntil:

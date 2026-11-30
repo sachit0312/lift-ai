@@ -16,7 +16,7 @@ appId: com.sachitgoyal.liftai
 - extendedWaitUntil:
     visible: Bench Press.*
     timeout: 10000
-- assertVisible: 'Working, 135 lb, 10 reps, RPE .*'
+- assertVisible: 'Working set 1, RPE not recorded, 135 lb, 10 reps'
 - tapOn:
     id: tab-train
 - assertVisible:

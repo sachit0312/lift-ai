@@ -4,17 +4,23 @@ appId: com.sachitgoyal.liftai
 - takeScreenshot: training-plan
 - tapOn:
     id: start-upcoming-workout
+- tapOn: Collapse Bench Press
+- waitForAnimationToEnd
 - scrollUntilVisible:
     element:
       text: Expand Seated Cable Row
     direction: DOWN
     centerElement: true
+- waitForAnimationToEnd
 - tapOn: Expand Seated Cable Row
+- assertVisible: Collapse Seated Cable Row
+- waitForAnimationToEnd
 - scrollUntilVisible:
     element:
       id: check-1-1
     direction: DOWN
     centerElement: true
+- waitForAnimationToEnd
 - tapOn:
     id: check-1-1
 - assertVisible:
@@ -41,13 +47,14 @@ appId: com.sachitgoyal.liftai
 - assertVisible: Collapse Bench Press
 - scrollUntilVisible:
     element:
-      text: Add set to Bench Press
+      id: add-set-1
     direction: DOWN
     speed: 20
     visibilityPercentage: 100
+    centerElement: true
 - waitForAnimationToEnd
 - tapOn:
-    text: Add set to Bench Press
+    id: add-set-1
 - assertVisible:
     id: sets-progress
     text: 1/13 sets

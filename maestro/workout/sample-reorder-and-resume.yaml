@@ -60,6 +60,6 @@ appId: com.sachitgoyal.liftai
     text: Seated Cable Row.*
     above:
       text: Bench Press.*
-- assertVisible: 'Working, 100 lb, 8 reps, RPE .*'
+- assertVisible: 'Working set 2, RPE 8, 100 lb, 8 reps'
 - tapOn: Bench Press
-- assertVisible: 'Working, 150 lb, 8 reps, RPE .*'
+- assertVisible: 'Working set 2, RPE 8, 150 lb, 8 reps'

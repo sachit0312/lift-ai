@@ -32,4 +32,32 @@ appId: com.sachitgoyal.liftai
 - tapOn:
     id: rpe-choice-8
 - assertVisible: Set 1, working.*
-- runFlow: ../setup/discard-active.yaml
+# The last Bench session has a 150 lb × 8 working set and no drop sets.
+# Logging after a tag change and a relaunch must retain those suggestions.
+- repeat:
+    times: 3
+    commands:
+      - tapOn:
+          id: set-tag-0-0
+- assertVisible: Set 1, drop.*
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible: Set 1, drop.*
+    timeout: 10000
+- tapOn:
+    id: check-0-0
+- assertVisible: 1/1 sets
+- tapOn:
+    id: finish-workout-btn
+- tapOn:
+    id: confirm-finish-workout
+- tapOn: Done
+- tapOn:
+    id: tab-progress
+- tapOn:
+    id: progress-journal-tab
+- tapOn:
+    text: Free Workout.*
+    index: 0
+- assertVisible: 'Drop set 1, RPE .*, 150 lb, 8 reps'

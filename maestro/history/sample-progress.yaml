@@ -19,6 +19,24 @@ appId: com.sachitgoyal.liftai
 - tapOn:
     id: metric-primary
 - takeScreenshot: progress-bench
+- scrollUntilVisible:
+    element:
+      text: '.*, Estimated 1RM, .* lb'
+      index: 0
+    direction: DOWN
+- tapOn:
+    text: '.*, Estimated 1RM, .* lb'
+    index: 0
+- scrollUntilVisible:
+    element: 'Working set 2, RPE 8, 150 lb, 8 reps'
+    direction: DOWN
+    centerElement: true
+- waitForAnimationToEnd
+- takeScreenshot: recent-session-sets
+- scrollUntilVisible:
+    element:
+      id: metric-volume
+    direction: UP
 - tapOn:
     id: metric-volume
 - scrollUntilVisible:
