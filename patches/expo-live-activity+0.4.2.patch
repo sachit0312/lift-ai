@@ -101,6 +101,17 @@ index 6fdf9f5..9f7966b 100644
        }
      }
    }
+diff --git a/node_modules/expo-live-activity/ios/LiveActivityAttributes.swift b/node_modules/expo-live-activity/ios/LiveActivityAttributes.swift
+--- a/node_modules/expo-live-activity/ios/LiveActivityAttributes.swift
++++ b/node_modules/expo-live-activity/ios/LiveActivityAttributes.swift
+@@ -5,6 +5,7 @@ struct LiveActivityAttributes: ActivityAttributes {
+   struct ContentState: Codable, Hashable {
+     var title: String
+     var subtitle: String?
++    var workoutStartDateInMilliseconds: Double?
+     var timerEndDateInMilliseconds: Double?
+     var progress: Double?
+     var imageName: String?
 diff --git a/node_modules/expo-live-activity/src/index.ts b/node_modules/expo-live-activity/src/index.ts
 index 675bc9e..67459c3 100644
 --- a/node_modules/expo-live-activity/src/index.ts

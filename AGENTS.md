@@ -75,7 +75,7 @@ Expo React Native workout tracker with SQLite local storage, Supabase cloud sync
 - Every set in an exercise block shares its `exercise_order`. A newly added exercise uses `max(existing exercise_order) + 1`; a newly added set inherits the block order.
 - At finish, deduplicate planned exercise IDs, insert ghost rows for planned-but-skipped exercises, stamp performed order, and compute template set/order changes before clearing blocks.
 - Ghost rows use this sentinel: `programmed_order IS NOT NULL AND exercise_order = 0 AND is_completed = 0 AND reps = 0 AND weight = 0`. Do not identify them with `exercise_order IS NULL`.
-- A plan or template start remains hidden until all set rows, coach notes and initial rest settings are saved. SQLite discards abandoned initializing rows on reopen. Set predictions match tag and occurrence, and explicit targets take precedence.
+- A plan or template start remains hidden until all set rows, coach notes and initial rest settings are saved. SQLite discards abandoned initializing rows on reopen. Historical weight and rep suggestions are matched by tag and occurrence and saved locally on each set. Changing its tag or resuming later preserves the suggestion. Explicit targets take precedence.
 - Each chart uses the latest three to five qualifying sessions within 30 days. Estimated 1RM takes the strongest completed working or failure set of 1–10 reps. Volume includes higher-rep and drop sets and excludes warmups. Bodyweight exercises chart best reps and total reps. Older sessions remain accessible.
 - Session notes persist to `workouts.session_notes`. Machine-note editing uses the exercise-level notes table and must flush/cancel its debounce with the workout lifecycle.
 
@@ -89,7 +89,8 @@ Expo React Native workout tracker with SQLite local storage, Supabase cloud sync
 - `currentMaxRestSeconds` is the progress denominator: set at rest start, grow on `+15s`, do not shrink on `-15s`, and do not restore it from disk.
 - Rest-completion notifications use the stable identifier `liftai-rest-complete`. Starting or adopting an activity after a dead JS process targets both the pending request and delivered card by that identifier, preserving unrelated app notifications. Notification operations are serialized, and cleanup rejections are reported to Sentry without skipping the other cleanup operation.
 - Rest updates set ActivityKit `staleDate` to the deadline through `patches/expo-live-activity+0.4.2.patch`. The widget uses `context.isStale` to hide expired rest UI, but whether iOS repaints exactly at `staleDate` remains unverified.
-- `plugins/withInteractiveLiveActivity/` overwrites upstream Swift files and merges App Group entitlement; it adds no Xcode project files. There are no AppIntents or interactive widget buttons.
+- The native bridge and the widget share the optional workout start timestamp from SQLite. Keep the bridge's patched ActivityKit content state and the widget's Swift definition in sync. Rest adjustments preserve this timestamp so the Lock Screen can show elapsed workout time beside the countdown.
+- `plugins/withInteractiveLiveActivity/` registers shared Swift sources with the app and widget targets and configures the App Group. The rest controls use App Intents.
 - The subtitle carries `Set X/Y|D`; strip the denominator at every display site. The main lock-screen timer progress view uses explicit empty label closures to avoid duplicating the separately rendered countdown; the iOS 16 fallback uses the default progress label.
 - The removed `workoutBridge`, `applyPendingWidgetActions`, and `liftai_action_queue` paths must not be reintroduced without a real reader/writer design.
 
