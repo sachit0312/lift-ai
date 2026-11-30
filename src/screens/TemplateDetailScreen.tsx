@@ -321,6 +321,9 @@ export default function TemplateDetailScreen() {
               </View>
             </View>
           </View>
+          {item.exercise_default_rest_seconds != null && (
+            <Text style={styles.restOverride}>Uses your {formatRestTime(item.exercise_default_rest_seconds)} exercise default on this device.</Text>
+          )}
         </View>
       </ScaleDecorator>
     );
@@ -443,6 +446,7 @@ const styles = StyleSheet.create({
   renameButton: { alignSelf: 'flex-start', minHeight: layout.touchMin, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
   renameText: { color: colors.primary, fontSize: fontSize.sm, fontWeight: fontWeight.semibold },
   description: { color: colors.textSecondary, fontSize: fontSize.sm, lineHeight: 19 },
+  restOverride: { color: colors.textSecondary, fontSize: fontSize.sm, marginTop: spacing.sm },
   list: {
     paddingHorizontal: layout.screenPaddingH,
     paddingVertical: spacing.md,

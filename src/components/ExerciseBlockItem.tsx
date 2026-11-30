@@ -117,6 +117,7 @@ export interface ExerciseBlockItemProps {
   block: ExerciseBlock;
   blockIdx: number;
   blockErrorKey: string;
+  lastInList?: boolean;
   isPRSet: (setId: string) => boolean;
   onAdjustRest: (blockIdx: number, delta: number) => void;
   onSaveRestDefault: (exerciseId: string, seconds: number) => Promise<void>;
@@ -138,6 +139,7 @@ const ExerciseBlockItem = React.memo(function ExerciseBlockItem({
   block,
   blockIdx,
   blockErrorKey,
+  lastInList,
   isPRSet,
   onAdjustRest,
   onSaveRestDefault,
@@ -186,7 +188,7 @@ const ExerciseBlockItem = React.memo(function ExerciseBlockItem({
   const completedSets = block.sets.filter(set => set.is_completed).length;
 
   return (
-    <View style={styles.exerciseCard} testID={`exercise-block-${block.exercise.id}`} onLayout={event => onBlockLayout?.(block.exercise.id, event.nativeEvent.layout.y)}>
+    <View style={[styles.exerciseCard, blockIdx === 0 && styles.firstExercise, lastInList && styles.lastExercise, expanded && styles.expandedExercise]} testID={`exercise-block-${block.exercise.id}`} onLayout={event => onBlockLayout?.(block.exercise.id, event.nativeEvent.layout.y)}>
       {/* Exercise header with name */}
       <View style={styles.exerciseHeaderRow}>
         <TouchableOpacity
@@ -194,14 +196,15 @@ const ExerciseBlockItem = React.memo(function ExerciseBlockItem({
           onPress={() => onToggleExpanded(block.exercise.id)}
           accessibilityRole="button"
           accessibilityLabel={`${expanded ? 'Collapse' : 'Expand'} ${block.exercise.name}`}
+          accessibilityValue={{ text: `${completedSets} of ${block.sets.length} sets complete` }}
           accessibilityState={{ expanded }}
           testID={`exercise-disclosure-${blockIdx}`}
         >
           <View style={styles.exerciseNameContainer}>
             <Text style={styles.exerciseName}>{block.exercise.name}</Text>
-            <Text style={styles.previousSession}>{completedSets}/{block.sets.length} sets{block.lastTime ? ` · ${block.lastTime}` : ''}</Text>
           </View>
-          <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={20} color={colors.primary} />
+          <Text style={styles.setCount}>{completedSets}/{block.sets.length}</Text>
+          <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={16} color={colors.textSecondary} />
         </TouchableOpacity>
         {expanded && <TouchableOpacity style={styles.settingsButton} testID={`exercise-settings-${blockIdx}`}
           accessibilityRole="button" accessibilityLabel={`${block.machineNotesExpanded ? 'Hide' : 'Show'} settings for ${block.exercise.name}`}
@@ -310,9 +313,7 @@ const ExerciseBlockItem = React.memo(function ExerciseBlockItem({
               )}
               <View style={[styles.checkCol, CHECK_COL_STYLE]}>
                 <TouchableOpacity
-                  style={[styles.checkBox, set.is_completed && styles.checkBoxDone,
-                    set.is_completed && set.tag === 'warmup' && styles.checkBoxWarmup,
-                    set.is_completed && set.tag === 'failure' && styles.checkBoxFailure]}
+                  style={styles.checkTarget}
                   onPress={() => {
                     Keyboard.dismiss();
                     onToggleComplete(blockIdx, setIdx);
@@ -322,9 +323,11 @@ const ExerciseBlockItem = React.memo(function ExerciseBlockItem({
                   accessibilityState={{ checked: set.is_completed }}
                   testID={`check-${blockIdx}-${setIdx}`}
                 >
-                  {set.is_completed && (
-                    <Ionicons name="checkmark" size={18} color={colors.background} />
-                  )}
+                  <View style={[styles.checkBox, set.is_completed && styles.checkBoxDone,
+                    set.is_completed && set.tag === 'warmup' && styles.checkBoxWarmup,
+                    set.is_completed && set.tag === 'failure' && styles.checkBoxFailure]}>
+                    {set.is_completed && <Ionicons name="checkmark" size={15} color={colors.background} />}
+                  </View>
                 </TouchableOpacity>
                 {isPRSet(set.id) && (
                   <View style={styles.prBadge}>
@@ -353,7 +356,6 @@ const ExerciseBlockItem = React.memo(function ExerciseBlockItem({
       </View>
 
       <View style={styles.restTimerRow}>
-        <View style={styles.restHeading}><Text style={styles.restLabel}>Rest timer</Text><Text style={styles.restDuration}>{`${Math.floor(block.restSeconds / 60)}:${String(block.restSeconds % 60).padStart(2, '0')}`}</Text></View>
         <TouchableOpacity
           style={styles.headerRestBtn}
           onPress={() => { onAdjustRest(blockIdx, -15); setRestDirty(true); setRestSaveError(false); }}
@@ -362,6 +364,7 @@ const ExerciseBlockItem = React.memo(function ExerciseBlockItem({
         >
           <Text style={styles.headerRestBtnText}>−15s</Text>
         </TouchableOpacity>
+        <View style={styles.restHeading}><Text style={styles.restLabel}>Rest timer</Text><Text style={styles.restDuration}>{`${Math.floor(block.restSeconds / 60)}:${String(block.restSeconds % 60).padStart(2, '0')}`}</Text></View>
         <TouchableOpacity
           style={styles.headerRestBtn}
           onPress={() => { onAdjustRest(blockIdx, 15); setRestDirty(true); setRestSaveError(false); }}
@@ -420,6 +423,7 @@ const ExerciseBlockItem = React.memo(function ExerciseBlockItem({
   if (prev.block !== next.block) return false;
   if (prev.expanded !== next.expanded) return false;
   if (prev.blockIdx !== next.blockIdx) return false;
+  if (prev.lastInList !== next.lastInList) return false;
   // O(1) string comparison for validation errors (pre-computed in parent)
   if (prev.blockErrorKey !== next.blockErrorKey) return false;
   // The parent supplies stable callbacks for row actions.
@@ -434,19 +438,17 @@ const styles = StyleSheet.create({
   // Exercise card
   exerciseCard: {
     backgroundColor: colors.surface,
-    borderRadius: borderRadius.lg,
     paddingHorizontal: spacing.md,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.md,
-    marginBottom: layout.cardGap,
-    borderWidth: 1,
+    paddingVertical: spacing.xs,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
   },
+  firstExercise: { borderTopLeftRadius: borderRadius.lg, borderTopRightRadius: borderRadius.lg },
+  lastExercise: { borderBottomLeftRadius: borderRadius.lg, borderBottomRightRadius: borderRadius.lg, borderBottomWidth: 0, marginBottom: layout.cardGap },
+  expandedExercise: { paddingBottom: spacing.sm },
   exerciseHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingRight: spacing.xs,
-    paddingBottom: spacing.sm,
   },
   disclosureButton: {
     flex: 1,
@@ -460,10 +462,10 @@ const styles = StyleSheet.create({
     minHeight: layout.touchMin,
     justifyContent: 'center',
   },
-  previousSession: { color: colors.textSecondary, fontSize: fontSize.sm, marginTop: spacing.xs },
+  setCount: { color: colors.textSecondary, fontSize: fontSize.sm, fontVariant: ['tabular-nums'] },
   restLabel: { color: colors.textSecondary, fontSize: fontSize.sm },
-  restHeading: { flex: 1, flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', gap: spacing.sm },
-  restDuration: { color: colors.primaryLight, fontSize: fontSize.lg, fontWeight: fontWeight.semibold },
+  restHeading: { flex: 1, flexDirection: 'row', alignItems: 'baseline', justifyContent: 'center', flexWrap: 'wrap', gap: spacing.xs },
+  restDuration: { color: colors.text, fontSize: fontSize.md, fontWeight: fontWeight.semibold, fontVariant: ['tabular-nums'] },
   inputErrorText: { color: colors.error, fontSize: fontSize.sm, marginBottom: spacing.sm },
   exerciseName: {
     color: colors.text,
@@ -485,11 +487,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    marginTop: spacing.md,
-    paddingHorizontal: spacing.sm,
-    borderTopWidth: 1,
+    marginTop: spacing.sm,
+    borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: colors.border,
-    paddingTop: spacing.sm,
+    paddingTop: spacing.xs,
   },
   saveRestDefault: { alignSelf: 'flex-start', minHeight: layout.touchMin, justifyContent: 'center', paddingHorizontal: spacing.sm },
   saveRestDefaultText: { color: colors.primary, fontSize: fontSize.sm, fontWeight: fontWeight.semibold },
@@ -497,7 +498,6 @@ const styles = StyleSheet.create({
     minWidth: layout.touchMin,
     height: layout.touchMin,
     borderRadius: borderRadius.md,
-    backgroundColor: colors.surfaceLight,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -628,9 +628,15 @@ const styles = StyleSheet.create({
   },
 
   // Checkbox
-  checkBox: {
+  checkTarget: {
     width: layout.touchMin,
     height: layout.touchMin,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkBox: {
+    width: 23,
+    height: 23,
     borderRadius: borderRadius.full,
     borderWidth: 1.5,
     borderColor: colors.border,

@@ -211,12 +211,11 @@ export const styles = StyleSheet.create({
     fontWeight: fontWeight.semibold,
   },
   bottomDock: {
-    backgroundColor: colors.background,
-    borderTopWidth: 1,
+    backgroundColor: colors.surface,
+    borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: colors.border,
     paddingHorizontal: layout.screenPaddingH,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.md,
+    paddingBottom: spacing.xs,
   },
 
   // Session notes

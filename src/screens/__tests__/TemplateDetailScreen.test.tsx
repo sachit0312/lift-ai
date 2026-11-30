@@ -54,6 +54,7 @@ describe('TemplateDetailScreen', () => {
         default_sets: 4,
         warmup_sets: 0,
         rest_seconds: 120,
+        exercise_default_rest_seconds: 90,
         exercise: {
           id: 'ex1',
           user_id: 'local',
@@ -75,6 +76,7 @@ describe('TemplateDetailScreen', () => {
     // New vertical layout shows value in stepper label
     expect(getByTestId('sets-value-0')).toHaveTextContent('4 working');
     expect(getByTestId('rest-value-0')).toHaveTextContent('2:00 rest');
+    expect(getByText('Uses your 1:30 exercise default on this device.')).toBeTruthy();
   });
 
   it('renders empty state when no exercises', async () => {

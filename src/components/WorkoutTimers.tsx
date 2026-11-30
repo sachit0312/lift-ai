@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
-import { colors, spacing, fontSize, fontWeight, borderRadius, layout } from '../theme';
+import { Ionicons } from '@expo/vector-icons';
+import { colors, spacing, fontSize, fontWeight, layout } from '../theme';
 
 // ─── RestTimerBar (self-contained countdown, avoids parent re-renders every second) ───
 
@@ -34,12 +35,13 @@ export const RestTimerBar = React.memo(function RestTimerBar({
     <View style={styles.restBar}>
       <View style={styles.restBarHeader}>
         <View style={styles.restContext}>
-          <Text style={styles.restBarLabel}>Resting from</Text>
+          <Ionicons name="timer-outline" size={17} color={colors.textSecondary} />
+          <Text style={styles.restBarLabel}>Rest ·</Text>
           <Text style={styles.restExerciseName} numberOfLines={1} testID="rest-owner">{exerciseName}</Text>
         </View>
-        <Text style={styles.restBarTime} testID="rest-countdown">
-          {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, '0')}
-        </Text>
+        <TouchableOpacity style={styles.restSkipBtn} onPress={onDismiss} accessibilityRole="button" accessibilityLabel="Skip rest">
+          <Text style={styles.restSkipText}>Skip</Text>
+        </TouchableOpacity>
       </View>
       <View style={styles.restBarInner}>
         <View
@@ -53,11 +55,11 @@ export const RestTimerBar = React.memo(function RestTimerBar({
         <TouchableOpacity style={styles.restAdjustBtn} onPress={() => onAdjust(-15)} accessibilityRole="button" accessibilityLabel="Reduce rest by 15 seconds">
           <Text style={styles.restAdjustText}>−15s</Text>
         </TouchableOpacity>
+        <Text style={styles.restBarTime} testID="rest-countdown">
+          {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, '0')}
+        </Text>
         <TouchableOpacity style={styles.restAdjustBtn} onPress={() => onAdjust(15)} accessibilityRole="button" accessibilityLabel="Add 15 seconds of rest">
           <Text style={styles.restAdjustText}>+15s</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.restSkipBtn} onPress={onDismiss} accessibilityRole="button" accessibilityLabel="Skip rest">
-          <Text style={styles.restSkipText}>Skip</Text>
         </TouchableOpacity>
       </View>
     </View>
@@ -89,11 +91,6 @@ export const ElapsedTimer = React.memo(function ElapsedTimer({ startedAt }: { st
 
 const styles = StyleSheet.create({
   restBar: {
-    backgroundColor: colors.surfaceLight,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: borderRadius.md,
-    padding: spacing.md,
     maxWidth: 600,
     alignSelf: 'center',
     width: '100%',
@@ -102,33 +99,35 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: spacing.sm,
     gap: spacing.sm,
   },
   restContext: {
     flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
   },
   restBarLabel: {
     color: colors.textSecondary,
     fontSize: fontSize.sm,
   },
   restExerciseName: {
+    flexShrink: 1,
     color: colors.text,
     fontSize: fontSize.md,
     fontWeight: fontWeight.semibold,
   },
   restBarTime: {
     color: colors.primary,
-    fontSize: fontSize.xxl,
+    fontSize: fontSize.xl,
     fontWeight: fontWeight.bold,
     fontVariant: ['tabular-nums'],
   },
   restBarInner: {
-    height: 4,
+    height: 2,
     borderRadius: 2,
     backgroundColor: colors.border,
     overflow: 'hidden',
-    marginBottom: spacing.sm,
   },
   restBarFill: {
     height: '100%',
@@ -138,16 +137,15 @@ const styles = StyleSheet.create({
   restBarActions: {
     flexDirection: 'row',
     justifyContent: 'space-between',
+    alignItems: 'center',
     gap: spacing.xs,
   },
   restAdjustBtn: {
-    backgroundColor: colors.surface,
-    borderRadius: borderRadius.sm,
-    paddingHorizontal: spacing.sm,
+    paddingHorizontal: spacing.xs,
+    minWidth: layout.touchMin,
     minHeight: layout.touchMin,
     justifyContent: 'center',
     alignItems: 'center',
-    flex: 1,
   },
   restAdjustText: {
     color: colors.textSecondary,
@@ -155,14 +153,10 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.medium,
   },
   restSkipBtn: {
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: borderRadius.sm,
-    paddingHorizontal: spacing.sm,
+    minWidth: layout.touchMin,
     minHeight: layout.touchMin,
     justifyContent: 'center',
     alignItems: 'center',
-    flex: 1,
   },
   restSkipText: {
     color: colors.primaryLight,

@@ -115,7 +115,7 @@ appId: com.sachitgoyal.liftai
 - tapOn:
     text: Upper body.*
     index: 0
-- assertVisible: 'Working, 145 lb, 6 reps, RPE .*'
+- assertVisible: 'Working set 5, RPE .*, 145 lb, 6 reps'
 - assertVisible:
     text: Bench Press.*
     above:

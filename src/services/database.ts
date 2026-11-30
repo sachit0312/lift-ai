@@ -76,6 +76,7 @@ interface TemplateExerciseJoinRow {
   default_sets: number;
   warmup_sets: number;
   rest_seconds: number | null;
+  exercise_default_rest_seconds: number | null;
   exercise_user_id: string | null;
   exercise_name: string;
   exercise_type: string;
@@ -1022,12 +1023,13 @@ export function deleteTemplate(id: string): Promise<void> {
 export function getTemplateExercises(templateId: string): Promise<TemplateExercise[]> {
   return withDb('getTemplateExercises', async (database) => {
     const rows = await database.getAllAsync<TemplateExerciseJoinRow>(
-      `SELECT te.*, e.user_id as exercise_user_id, e.name as exercise_name, e.type as exercise_type, e.muscle_groups as exercise_muscle_groups, e.training_goal as exercise_training_goal, e.description as exercise_description, e.created_at as exercise_created_at
+      `SELECT te.*, n.default_rest_seconds AS exercise_default_rest_seconds, e.user_id as exercise_user_id, e.name as exercise_name, e.type as exercise_type, e.muscle_groups as exercise_muscle_groups, e.training_goal as exercise_training_goal, e.description as exercise_description, e.created_at as exercise_created_at
        FROM template_exercises te
        JOIN exercises e ON te.exercise_id = e.id
+       LEFT JOIN user_exercise_notes n ON n.exercise_id = e.id AND n.user_id = ?
        WHERE te.template_id = ?
        ORDER BY te.sort_order`,
-      templateId,
+      await resolveUserId(), templateId,
     );
     return rows.map((r: TemplateExerciseJoinRow) => ({
       id: r.id,
@@ -1037,6 +1039,7 @@ export function getTemplateExercises(templateId: string): Promise<TemplateExerci
       default_sets: r.default_sets,
       warmup_sets: r.warmup_sets ?? 0,
       rest_seconds: r.rest_seconds ?? 150,
+      exercise_default_rest_seconds: r.exercise_default_rest_seconds ?? null,
       exercise: parseExerciseFromTemplateJoin(r),
     }));
   });

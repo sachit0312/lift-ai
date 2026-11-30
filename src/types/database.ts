@@ -37,6 +37,7 @@ export interface TemplateExercise {
   default_sets: number;
   warmup_sets: number;
   rest_seconds: number;
+  exercise_default_rest_seconds?: number | null;
   exercise?: Exercise;
 }
 

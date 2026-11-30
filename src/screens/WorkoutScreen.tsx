@@ -498,6 +498,7 @@ export default function WorkoutScreen({
             block={block}
             blockIdx={blockIdx}
             blockErrorKey={blockErrorKeys[blockIdx] ?? ''}
+            lastInList={blockIdx === exerciseBlocks.length - 1}
             isPRSet={isPRSet}
             onSaveRestDefault={saveExerciseRestDefault}
             onAdjustRest={handleAdjustExerciseRest}
