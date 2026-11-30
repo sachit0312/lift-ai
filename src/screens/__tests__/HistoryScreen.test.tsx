@@ -163,7 +163,22 @@ describe('HistoryScreen', () => {
     expect(getByText('F')).toBeTruthy();
     expect(queryByText('W')).toBeNull();
     expect(getByText('RPE')).toBeTruthy();
+    expect(getByText('Load')).toBeTruthy();
+    expect(getAllByText('135 lb')).toHaveLength(2);
     expect(getAllByText('8')).toHaveLength(2);
+  });
+
+  it('shows zero load as bodyweight in the journal', async () => {
+    mockedGetWorkoutHistory.mockResolvedValue([createMockWorkout({ id: 'w1', template_name: 'Pull Day' })]);
+    mockedGetAllExercises.mockResolvedValue([createMockExercise({ id: 'pullup', name: 'Pull-up', type: 'bodyweight' })]);
+    mockedGetWorkoutSets.mockResolvedValue([createMockWorkoutSet({ exercise_id: 'pullup', weight: 0, reps: 8 })]);
+
+    const view = renderJournal();
+    fireEvent.press(await view.findByText('Pull Day'));
+
+    await view.findByText('Pull-up');
+    expect(view.getByText('BW')).toBeTruthy();
+    expect(view.getByLabelText('Working set 1, RPE not recorded, bodyweight, 8 reps')).toBeTruthy();
   });
 
   it('tapping exercise name opens history modal', async () => {

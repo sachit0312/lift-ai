@@ -6,8 +6,7 @@ import { colors, spacing, fontSize, fontWeight, borderRadius } from '../theme';
 import { getExerciseHistory } from '../services/database';
 import { calculateEstimated1RM } from '../utils/oneRepMax';
 import { parseWorkoutTime } from '../utils/format';
-import { loggedRpe } from '../utils/setTagUtils';
-import HistorySetMarker from './HistorySetMarker';
+import HistorySetTable from './HistorySetTable';
 import * as Sentry from '@sentry/react-native';
 import type { Exercise, WorkoutSet } from '../types/database';
 
@@ -239,20 +238,16 @@ export default function ExerciseHistoryContent({ exercise, embedded = false, ref
           {displayedSessions.map((session, i) => (
             <View key={session.id} style={styles.sessionCard} testID={`session-row-${i}`}>
               <TouchableOpacity style={styles.sessionHeading} accessibilityRole="button" accessibilityState={{ expanded: openSession === session.id }}
+                accessibilityLabel={`${formatSessionDate(session.date)}, ${showVolume ? secondaryLabel : primaryLabel}, ${metricValue(session) > 0 ? `${metricValue(session).toLocaleString()} ${metricUnit}` : 'not available'}`}
                 onPress={() => setOpenSession(current => current === session.id ? null : session.id)}>
                 <Text style={styles.sessionDate} testID={`session-date-${i}`}>{formatSessionDate(session.date)}</Text>
-                <Text style={styles.sessionSummary}>{metricValue(session) > 0 ? `${metricValue(session).toLocaleString()} ${metricUnit}` : '—'}</Text>
+                <View style={styles.sessionSummary}>
+                  <Text style={styles.sessionMetricLabel}>{showVolume ? secondaryLabel : primaryLabel}</Text>
+                  <Text style={styles.sessionMetricValue}>{metricValue(session) > 0 ? `${metricValue(session).toLocaleString()} ${metricUnit}` : '—'}</Text>
+                </View>
                 <Ionicons name={openSession === session.id ? 'chevron-up' : 'chevron-down'} size={15} color={colors.textSecondary} />
               </TouchableOpacity>
-              {openSession === session.id && session.sets.map((s) => (
-                <View key={s.id} style={styles.sessionSetRow}>
-                  <HistorySetMarker tag={s.tag} number={s.set_number} />
-                  <Text style={styles.sessionRpe}>{loggedRpe(s) == null ? '—' : `RPE ${loggedRpe(s)}`}</Text>
-                  <Text style={styles.sessionSetDetail}>
-                    {bodyweight && s.weight === 0 ? 'Bodyweight' : `${s.weight}lb`} × {s.reps}
-                  </Text>
-                </View>
-              ))}
+              {openSession === session.id && <HistorySetTable sets={session.sets} bodyweight={bodyweight} />}
             </View>
           ))}
           {(recentSessions.length > 3 || hasOlder) && <TouchableOpacity
@@ -366,7 +361,9 @@ const styles = StyleSheet.create({
     marginTop: spacing.lg,
   },
   sessionHeading: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  sessionSummary: { flex: 1, textAlign: 'right', color: colors.text, fontVariant: ['tabular-nums'] },
+  sessionSummary: { flex: 1, alignItems: 'flex-end', paddingVertical: spacing.xs },
+  sessionMetricLabel: { color: colors.textSecondary, fontSize: fontSize.sm },
+  sessionMetricValue: { color: colors.text, fontSize: fontSize.md, fontWeight: fontWeight.semibold, fontVariant: ['tabular-nums'] },
   sessionCard: {
     backgroundColor: colors.surface,
     borderRadius: borderRadius.md,
@@ -378,17 +375,6 @@ const styles = StyleSheet.create({
     fontSize: fontSize.sm,
     fontWeight: fontWeight.medium,
     marginBottom: spacing.xs,
-  },
-  sessionSetRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    paddingVertical: spacing.xs,
-  },
-  sessionRpe: {
-    color: colors.textSecondary,
-    fontSize: fontSize.sm,
-    minWidth: 52,
   },
   sessionSetDetail: {
     color: colors.text,

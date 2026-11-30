@@ -9,8 +9,7 @@ import * as Sentry from '@sentry/react-native';
 import { colors, spacing, fontSize, fontWeight, borderRadius, layout } from '../theme';
 import { getWorkoutHistory, getWorkoutSets, getAllExercises } from '../services/database';
 import { formatDuration, formatDate } from '../utils/format';
-import { loggedRpe, setTypeNames } from '../utils/setTagUtils';
-import HistorySetMarker from '../components/HistorySetMarker';
+import HistorySetTable from '../components/HistorySetTable';
 import ExerciseDetailModal from '../components/ExerciseDetailModal';
 import ExerciseHistoryContent from '../components/ExerciseHistoryContent';
 import type { Workout, WorkoutSet, Exercise } from '../types/database';
@@ -189,21 +188,7 @@ export default function HistoryScreen() {
                       <Ionicons name="stats-chart-outline" size={18} color={colors.primaryLight} />
                     </TouchableOpacity>}
                   </View>
-                  {openGroup === exerciseId && <>
-                  <View style={styles.setRow}>
-                    <Text style={[styles.setColumnHeader, styles.setTypeColumn]}>Set</Text>
-                    <Text style={[styles.setColumnHeader, styles.rpeColumn]}>RPE</Text>
-                    <Text style={[styles.setColumnHeader, styles.setColumn]}>lb</Text>
-                    <Text style={[styles.setColumnHeader, styles.setColumn]}>Reps</Text>
-                  </View>
-                  {sets.map(set => <View key={set.id} style={styles.setRow} accessible
-                    accessibilityLabel={`${setTypeNames[set.tag]}, ${set.weight == null ? 'no load' : `${set.weight} lb`}, ${set.reps ?? 'no'} reps, RPE ${loggedRpe(set) ?? 'not recorded'}`}>
-                    <View style={styles.setTypeColumn}><HistorySetMarker tag={set.tag} number={set.set_number} /></View>
-                    <Text style={[styles.setValue, styles.rpeColumn]}>{loggedRpe(set) ?? '–'}</Text>
-                    <Text style={[styles.setValue, styles.setColumn]}>{set.weight ?? '–'}</Text>
-                    <Text style={[styles.setValue, styles.setColumn]}>{set.reps ?? '–'}</Text>
-                  </View>)}
-                  </>}
+                  {openGroup === exerciseId && <HistorySetTable sets={sets} bodyweight={exercise?.type === 'bodyweight'} />}
                 </View>
               );
             }))}
@@ -420,19 +405,6 @@ const styles = StyleSheet.create({
   groupToggle: { flex: 1, minHeight: layout.touchMin, flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   liftDetails: { width: layout.touchMin, minHeight: layout.touchMin, alignItems: 'center', justifyContent: 'center' },
   exerciseName: { flex: 1, flexShrink: 1, color: colors.primaryLight, fontSize: fontSize.md, fontWeight: fontWeight.semibold },
-  setRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: spacing.sm,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.border,
-    gap: spacing.sm,
-  },
-  setTypeColumn: { width: 40 },
-  rpeColumn: { width: 42, textAlign: 'left' },
-  setColumn: { flex: 1, textAlign: 'right' },
-  setColumnHeader: { color: colors.textSecondary, fontSize: fontSize.sm },
-  setValue: { color: colors.text, fontSize: fontSize.md, fontVariant: ['tabular-nums'] },
   statusRow: {
     flexDirection: 'row',
     alignItems: 'center',

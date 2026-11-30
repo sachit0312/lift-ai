@@ -42,15 +42,19 @@ describe('ExerciseHistoryContent', () => {
     const view = render(<ExerciseHistoryContent exercise={bench} />);
     fireEvent.press(await view.findByTestId('session-date-0'));
     for (const symbol of ['W', '2', 'F', 'D']) expect(view.getByText(symbol)).toBeTruthy();
-    expect(view.getByText('RPE 8')).toBeTruthy();
-    expect(view.getByText('RPE 10')).toBeTruthy();
+    expect(view.getByText('RPE')).toBeTruthy();
+    expect(view.getByText('8')).toBeTruthy();
+    expect(view.getAllByText('10').length).toBeGreaterThan(0);
+    expect(view.getByText('Load')).toBeTruthy();
+    expect(view.getByText('Reps')).toBeTruthy();
+    expect(view.getByLabelText('Working set 2, RPE 8, 135 lb, 10 reps')).toBeTruthy();
     expect(view.queryByText('Working')).toBeNull();
   });
 
   it('switches the single chart from estimated 1RM to session volume', async () => {
     const view = render(<ExerciseHistoryContent exercise={bench} />);
     fireEvent(await view.findByTestId('exercise-chart-group'), 'layout', { nativeEvent: { layout: { width: 287.5 } } });
-    expect(view.getByText('Estimated 1RM')).toBeTruthy();
+    expect(view.getAllByText('Estimated 1RM').length).toBeGreaterThan(0);
     const first = jest.mocked(LineChart).mock.calls.at(-1)?.[0];
     expect(first?.width).toBe(287);
     expect(first?.data.labels).toEqual(['1/20', '1/25', '1/29']);
@@ -113,6 +117,15 @@ describe('ExerciseHistoryContent', () => {
     expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.datasets[0].data).toEqual([1200, 1200, 1200]);
   });
 
+  it('labels each recent value with the selected metric', async () => {
+    const view = render(<ExerciseHistoryContent exercise={bench} />);
+    await view.findByTestId('session-row-0');
+    expect(view.getAllByText('Estimated 1RM').length).toBeGreaterThan(1);
+    fireEvent.press(view.getByTestId('metric-volume'));
+    expect(view.getAllByText('Session volume').length).toBeGreaterThan(1);
+    expect(view.getByLabelText(/Jan 29, Session volume, 870 lb/)).toBeTruthy();
+  });
+
   it('shows bodyweight best reps and total reps with zero added load', async () => {
     const pullup = createMockExercise({ id: 'pullup', type: 'bodyweight' });
     const reps = [12, 15, 18].map(day => createMockSession(`2026-01-${day}T10:00:00Z`, [
@@ -121,7 +134,7 @@ describe('ExerciseHistoryContent', () => {
     jest.mocked(getExerciseHistory).mockResolvedValue(reps);
     const view = render(<ExerciseHistoryContent exercise={pullup} />);
     fireEvent(await view.findByTestId('exercise-chart-group'), 'layout', { nativeEvent: { layout: { width: 300 } } });
-    expect(view.getByText('Best reps')).toBeTruthy();
+    expect(view.getAllByText('Best reps').length).toBeGreaterThan(0);
     expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.datasets[0].data).toEqual([12, 15, 18]);
     fireEvent.press(view.getByTestId('metric-volume'));
     expect(jest.mocked(LineChart).mock.calls.at(-1)?.[0].data.datasets[0].data).toEqual([17, 20, 23]);
